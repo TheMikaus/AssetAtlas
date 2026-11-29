@@ -112,6 +112,15 @@ Kept separate from the above on purpose. Nothing below exists in source.
   `dispose`) logs any gap over 750 ms between its own 250 ms ticks, with a
   tally of the stages that ran. It is the only thing in the app that can say
   what froze the window; see DECISIONS.md OBS-001.
+- Verified — what a keystroke in the search box costs, measured on
+  the 480,826-asset catalog (2026-11-29): one filter pass of 485 ms plus a
+  collapse of 198 ms warm, 681 ms cold. The sort is not re-run (keyed on
+  catalog revision and sort mode) and the unqueried pass behind the
+  denominator stays cached. Both typing-driven filters therefore wait
+  `typingPauseMs` (400 ms) after the last keystroke via `TypingDebouncer`,
+  each with its own timer; emptying either box applies at once. See
+  DECISIONS.md PERF-005, and do not confuse it with `ListRefreshCoalescer`
+  (PERF-004), which coalesces background verdicts instead.
 
 ## Interfaces and dependencies
 - Verified: `embedding_store.py` uses the standard library only (`array`,

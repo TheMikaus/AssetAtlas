@@ -686,3 +686,50 @@ Record significant **approved** decisions; do not confuse proposals with impleme
   ten, a verdict after a quiet spell still redraws, and cancelling drops the
   pending one. Revisit when `UiStallWatchdog` reports a block whose tally is
   dominated by `filter` and `collapse` again.
+
+## PERF-005 — The filter waits for the typist (Accepted, 2026-11-29)
+
+- **Context:** Mike reported the filter lagging while typing. The search box
+  was already debounced, at 120 ms (`_onSearchChanged`), and that is shorter
+  than an ordinary gap inside typing -- 150 ms a key is brisk but
+  unremarkable -- so nearly every letter started a filter pass. Measured on
+  the real 480,826-asset catalog by
+  `test/select_and_switch_cost_test.dart` (ATLAS_BENCH=1, 2026-11-29): a
+  pass carrying a query costs **485 ms**, the collapse after it **198 ms**
+  with its keys warm and **681 ms** cold. Both run on the UI thread, so a
+  pass started mid-word blocks the keystrokes behind it, which is what the
+  box felt like. The sort is not re-run (its key carries the catalog
+  revision and sort mode, not the query) and the unqueried pass behind the
+  `12 / 300` denominator stays cached, so one keystroke costs one pass plus
+  one collapse, about 0.7 s.
+- **Decision and rationale:** `TypingDebouncer` restarts its timer on every
+  keystroke and runs the filter `typingPauseMs` = **400 ms** after the last
+  one. 400 ms clears the gaps inside typing and is still shorter than the
+  0.7 s pass it holds back, so the worst case is about 1.1 s from the last
+  keystroke to a filtered list, against a window that previously could not
+  echo the letters being typed. Emptying the box filters immediately
+  (`runNow`): the unfiltered list is already cached, and a cleared box still
+  showing matches reads as broken. The folder box gets the same treatment
+  and its own timer -- it walks and rebuilds a tree of 20,655 folders per
+  keystroke, and a keystroke in one box must not cancel the pass the other
+  is waiting on.
+- **Tradeoffs / risks:**
+  - 400 ms of deliberate delay after typing stops. It buys back the
+    keystrokes the old window was dropping on the floor.
+  - Distinct from `ListRefreshCoalescer` (PERF-004) and easy to confuse:
+    that one fires a fixed window after the **first** request in a burst,
+    this one restarts on each. Both exist because the questions differ --
+    "has the user stopped?" against "how often may the list redraw?"
+  - It does not make a pass cheaper. 485 ms over the catalog is still the
+    cost of the one pass that does run; incremental filtering remains the
+    real answer and is unstarted.
+- **Affected components and source references:** `lib/main.dart` --
+  `typingPauseMs`, `TypingDebouncer`, `_searchDebounce`,
+  `_folderFilterDebounce`, `_onSearchChanged`, `_onFolderFilterChanged`.
+- **Validation and revisit trigger:**
+  `test/typing_debouncer_test.dart` (7 tests, on the fake clock) and a
+  widget-level regression test in `test/browse_ui_test.dart` that types
+  `d/do/doo/door` at 150 ms a letter and asserts `uiStageCounts['filter']`
+  stays at 0 until typing stops -- verified failing with the window set back
+  to 120 ms, passing at 400 ms. Revisit if a pass gets cheap enough to run
+  per keystroke, which is what incremental filtering would mean.

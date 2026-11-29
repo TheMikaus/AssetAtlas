@@ -241,8 +241,8 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.enterText(searchField(), 'door');
-      // The query is debounced by 120ms.
-      await tester.pump(const Duration(milliseconds: 200));
+      // The query waits for typing to stop -- typingPauseMs.
+      await tester.pump(const Duration(milliseconds: 600));
       expect(tester.widget<TextField>(searchField()).controller?.text, 'door');
 
       await tester.scrollUntilVisible(
@@ -254,6 +254,38 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
 
       expect(tester.widget<TextField>(searchField()).controller?.text, 'door');
+    });
+
+    testWidgets('no filter pass runs while the word is still arriving', (
+      tester,
+    ) async {
+      // The lag reported from the app: each filter pass runs on the UI
+      // thread (485 ms on the real catalog), so one started between two
+      // keystrokes blocks the keystrokes behind it. `uiStageCounts` is the
+      // instrument from OBS-001, counting the passes rather than timing
+      // them, which is what makes this check sound on a fast test catalog.
+      await tester.pumpWidget(const AssetAtlasApp(enablePersistence: false));
+      await tester.pumpAndSettle();
+
+      uiStageCounts.clear();
+      for (final typed in ['d', 'do', 'doo', 'door']) {
+        await tester.enterText(searchField(), typed);
+        // Brisk, ordinary typing -- and longer than the 120 ms window this
+        // replaced, which is why every letter used to start a pass.
+        await tester.pump(const Duration(milliseconds: 150));
+      }
+      expect(
+        uiStageCounts['filter'] ?? 0,
+        0,
+        reason: 'the thread belongs to the typist until they stop',
+      );
+
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(
+        uiStageCounts['filter'] ?? 0,
+        greaterThan(0),
+        reason: 'and then the list catches up',
+      );
     });
   });
 

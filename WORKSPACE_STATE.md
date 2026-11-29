@@ -60,6 +60,14 @@ Playdate framework: N/A
   analyze clean. Version 1.10.29.
 - `a1b37b8` Adopted the new behaviour contract, `.claude/` agents/skills/rules,
   and continuity documents. Previous instructions kept as `CLAUDE.old.md`.
+- 2026-11-29: PR #4 opened for the five fixes below and green on CI
+  (checkout bumped to v7 for the Node 20 deprecation, workflow_dispatch
+  added so a branch without a pull request can still be built). Then the
+  filter lag Mike reported: the search box was debounced at 120 ms, shorter
+  than an ordinary gap inside typing, so nearly every letter started a
+  485 ms pass on the UI thread. Both typing-driven filters now wait 400 ms
+  after the last keystroke (PERF-005), with a widget-level regression test
+  verified failing at 120 ms.
 - 2026-11-25 (late): the "visual tagging has not been started" note and the
   model that would not load, both investigated against the running app and
   both fixed. Tagging was in fact complete -- `tag_assets.py --dry-run`:
@@ -156,6 +164,10 @@ Playdate framework: N/A
   window itself is the one check nobody has run.
 
 ## Problems
+- Auto-fix could not be enabled for PR #4: the desktop app refuses, saying
+  the repository could not be matched to this session's folders. Mike can
+  link it himself from the PR bar ("Linked by Claude" on its row). Until
+  then a CI failure on that pull request will not wake this session.
 - The UI thread burn of 2026-11-25 is **diagnosed and fixed** (PERF-004): the
   texture filter's lazy validation refreshed the whole list per file. The
   evidence fits it exactly -- continuous for 50+ minutes, event-loop turns
@@ -203,6 +215,9 @@ Playdate framework: N/A
   100–400 MB, unmeasured.
 
 ## User Directives
+- 2026-11-29: "the actual filter should wait until the user has stopped
+  typing before attempting to filter" — approval for PERF-005. Also:
+  turn Auto-fix on for PR #4, which the app refused (see Problems).
 - 2026-11-25 (late): "Investigate and fix the issues you find" -- approval for
   the four fixes above, and for the investigation that found them. Stopping
   the wedged app was asked for and refused by the sandbox, so the build is
@@ -238,6 +253,7 @@ Playdate framework: N/A
 - OBS-001 Accepted — the app names the stage that froze it.
 - TAG-002 Accepted — the tagging strip reports the store, not this process.
 - PERF-004 Accepted — one list refresh per sweep of texture verdicts.
+- PERF-005 Accepted — typing-driven filters wait for the typist (400 ms).
 - EMB-001 Accepted — embeddings in a flat file beside the catalog, not in it.
 - EMB-002 Accepted in principle — similarity search in a native helper.
 - EMB-003 Accepted on evidence — the texture-to-model link comes from

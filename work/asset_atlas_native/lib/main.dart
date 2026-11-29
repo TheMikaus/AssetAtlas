@@ -183,7 +183,7 @@ const zipArchiveIdleTimeout = Duration(seconds: 5);
 /// Not const only so tests can shrink it and watch eviction happen without
 /// writing half a gigabyte of fixtures. Nothing in the app assigns to it.
 var maxTextureBitmapCacheBytes = 512 * 1024 * 1024;
-const appVersion = '1.10.52';
+const appVersion = '1.10.53';
 const _maxConcurrentModelValidations = 3;
 
 /// How many chunks are classified at once.
@@ -557,7 +557,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
   String? _lastSelectionAnchorId;
   String? folderFilter;
   final expandedFolders = <String>{};
-  Timer? _searchDebounce;
+  final TypingDebouncer _searchDebounce = TypingDebouncer();
+  final TypingDebouncer _folderFilterDebounce = TypingDebouncer();
   ScanHandle? _activeScan;
 
   /// Visual tagging, running behind everything else.
@@ -1143,7 +1144,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
   @override
   void dispose() {
     _activeScan?.cancel();
-    _searchDebounce?.cancel();
+    _searchDebounce.cancel();
+    _folderFilterDebounce.cancel();
     searchController.dispose();
     folderFilterController.dispose();
     unawaited(AtlasBridge.instance.stop());
@@ -1730,17 +1732,37 @@ class _CatalogScreenState extends State<CatalogScreen> {
     _activateAsset(visible[nextIndex]);
   }
 
-  /// A scan of 48k assets costs tens of milliseconds, so run it when typing
-  /// pauses rather than on every character.
+  /// Filters once typing stops, not once per character.
+  ///
+  /// The pass this starts costs 485 ms over the catalog, plus 198 ms to
+  /// collapse, and it runs on the UI thread -- so one started mid-word
+  /// blocks the keystrokes that follow it. See [typingPauseMs].
   void _onSearchChanged(String value) {
-    _searchDebounce?.cancel();
     if (value.isEmpty) {
-      setState(() => query = '');
+      // Nothing to wait for: an empty query is the list the box showed
+      // before anything was typed, and that pass is still cached.
+      _searchDebounce.runNow(() => setState(() => query = ''));
       return;
     }
-    _searchDebounce = Timer(const Duration(milliseconds: 120), () {
+    _searchDebounce.run(() {
       if (!mounted) return;
       setState(() => query = value);
+    });
+  }
+
+  /// The folder box filters a tree of 20,655 folders, walked and rebuilt
+  /// per keystroke. Same treatment, and its own timer: a keystroke in one
+  /// box must not cancel the pass the other box is waiting on.
+  void _onFolderFilterChanged(String value) {
+    if (value.isEmpty) {
+      _folderFilterDebounce.runNow(
+        () => setState(() => folderTreeFilter = ''),
+      );
+      return;
+    }
+    _folderFilterDebounce.run(() {
+      if (!mounted) return;
+      setState(() => folderTreeFilter = value);
     });
   }
 
@@ -1972,8 +1994,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                       onRemoveSource: removeSource,
                       folderFilter: folderTreeFilter,
                       folderFilterController: folderFilterController,
-                      onFolderFilterChanged: (value) =>
-                          setState(() => folderTreeFilter = value),
+                      onFolderFilterChanged: _onFolderFilterChanged,
                       catalogRulesStale: catalogRulesStale,
                       onRescanAll: _rescanAllSources,
                       onForceRescanAll: () =>
@@ -10818,6 +10839,53 @@ const inArchiveModelExts = {'fbx', 'obj', 'stl', 'glb'};
 /// "Is this model textured?" is a question a swatch answers instantly, and a
 /// list of paths does not: a model can resolve its atlas correctly and still
 /// look grey, because that is the part of the atlas it uses.
+/// How long after the last keystroke a typing-driven filter waits.
+///
+/// Measured on the 480,826-asset catalog by
+/// `test/select_and_switch_cost_test.dart` on 2026-11-29: a filter pass
+/// carrying a query costs 485 ms and the collapse after it 198 ms with its
+/// keys warm, 681 ms cold -- all of it on the UI thread. At the old 120 ms
+/// an ordinary gap between two keystrokes was enough to start a pass, so a
+/// typed word queued several, and each one blocked the keystrokes behind
+/// it. This window is longer than the gaps inside typing and shorter than
+/// the pass it holds back.
+const typingPauseMs = 400;
+
+/// Runs work once typing stops.
+///
+/// Unlike [ListRefreshCoalescer], which fires a fixed window after the
+/// *first* request in a burst, this restarts its timer on every keystroke:
+/// what decides is the gap after the last one.
+class TypingDebouncer {
+  TypingDebouncer({this.window = const Duration(milliseconds: typingPauseMs)});
+
+  final Duration window;
+  Timer? _pending;
+
+  /// Replaces any pending action with this one, [window] from now.
+  void run(void Function() action) {
+    _pending?.cancel();
+    _pending = Timer(window, () {
+      _pending = null;
+      action();
+    });
+  }
+
+  /// For the keystroke that cannot wait -- emptying the box, where the
+  /// result is already known and waiting only looks broken.
+  void runNow(void Function() action) {
+    cancel();
+    action();
+  }
+
+  bool get hasPending => _pending != null;
+
+  void cancel() {
+    _pending?.cancel();
+    _pending = null;
+  }
+}
+
 /// How long a sweep of background verdicts may hold back a list refresh.
 ///
 /// Longer than a refresh costs (two filter passes and two collapses over the
