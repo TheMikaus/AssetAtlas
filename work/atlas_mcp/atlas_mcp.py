@@ -19,6 +19,7 @@ See assetMatchesSearch and AssetItem.effectiveType in lib/main.dart.
 
 import atexit
 import base64
+import contextlib
 import io
 import json
 import os
@@ -173,7 +174,17 @@ def bridge_version():
 # ----------------------------------------------------------------- catalog
 
 
+@contextlib.contextmanager
 def open_catalog():
+    """The catalog, read-only, closed when the block ends.
+
+    The close is the point of the context manager. `with` on a bare
+    sqlite3 connection commits or rolls back and leaves the handle open,
+    which in a long-lived server means one open handle per tool call, and
+    on Windows a handle open on a file is a file that cannot be deleted --
+    measured as test suites unable to remove their own catalogs, leaving
+    5,869 directories under %TEMP%.
+    """
     if not DB_PATH or not os.path.exists(DB_PATH):
         raise AtlasError(
             "No Atlas catalog found at %s. Set ATLAS_MCP_DB to the "
@@ -182,7 +193,10 @@ def open_catalog():
     uri = "file:" + DB_PATH.replace(os.sep, "/").replace("?", "%3f") + "?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
     connection.row_factory = sqlite3.Row
-    return connection
+    try:
+        yield connection
+    finally:
+        connection.close()
 
 
 _TEXTURE_FOLDER = re.compile(r"(^|[\\/])(textures?|materials?)([\\/]|$)", re.I)
@@ -2574,6 +2588,23 @@ def embed_worker():
         # child whose stdin nobody closes keeps 283 MB resident.
         atexit.register(_embed_worker.close)
     return _embed_worker
+
+
+def close_embed_worker():
+    """Stop the worker and let go of the store it holds.
+
+    A worker is bound to one store, so anything that moves the store has to
+    close it -- `embed_worker` does that on the way in when the paths have
+    changed, which leaves the last one running until the process exits. In
+    a server that is what you want. In a test suite, where the store lives
+    in a temp directory about to be removed, the child's open handle on
+    `embeddings_index.sqlite` makes the file undeletable on Windows: eight
+    directories per run of `test_tagging.py`, measured 2026-11-29.
+    """
+    global _embed_worker
+    if _embed_worker is not None:
+        _embed_worker.close()
+        _embed_worker = None
 
 
 def run_visual_search(phrase=None, like_asset_id=None, top=20, source=None,

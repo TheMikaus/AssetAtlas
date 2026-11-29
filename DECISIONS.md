@@ -733,3 +733,54 @@ Record significant **approved** decisions; do not confuse proposals with impleme
   stays at 0 until typing stops -- verified failing with the window set back
   to 120 ms, passing at 400 ms. Revisit if a pass gets cheap enough to run
   per keystroke, which is what incremental filtering would mean.
+
+## HYG-001 — A handle closed is a file that can be deleted (Accepted, 2026-11-29)
+
+- **Context:** `%TEMP%` held **5,889 `atlas-*` directories**, 4,092 files
+  and 50.5 MB, the oldest from 2026-11-13. Two causes, both measured on
+  2026-11-29:
+  1. Of 24 `tempfile.mkdtemp` sites in the Python suites, 20 registered no
+     cleanup at all.
+  2. The four that did ask were **refused**, and asked with
+     `ignore_errors=True`, so nothing said so. `with sqlite3.connect(...)`
+     commits or rolls back; it does not close. Every one of the 15
+     `with open_catalog() as connection:` blocks left a handle open, and on
+     Windows an open handle makes a file undeletable. A probe showed it
+     exactly: after one `handle_tools_call` the catalog's directory could
+     not be removed, after an explicit `close()` it could.
+  The same held for the embedder: `_embed_worker` is a child process bound
+  to one store, kept until the process exits, so each `SimilarTest` left a
+  child holding `embeddings_index.sqlite` open in a directory already being
+  removed — eight per run.
+- **Decision and rationale:** `open_catalog` is now a
+  `@contextlib.contextmanager` that closes in a `finally`. Every call site
+  already used `with`, so none changed. `close_embed_worker()` stops the
+  child and drops the global, and the suite calls it before its store goes.
+  The suites' temp directories are created through a local `temp_dir`
+  helper that registers `shutil.rmtree` with `addCleanup` or
+  `addClassCleanup`, which run after the matching teardown, so a store
+  closed there is closed before its files go.
+- **Tradeoffs / risks:**
+  - `open_catalog()` no longer returns a connection, so a future caller
+    that forgets `with` gets a context manager rather than something it can
+    `.execute()` on. Every existing caller, `tagging.open_catalog_readonly`
+    included, already used `with`.
+  - Rows survive their connection (they are read into memory), but a
+    *cursor* used after the block would now fail. There is no `yield`
+    anywhere in `atlas_mcp.py`, so nothing can consume one lazily.
+  - The fix does not touch the 5,889 directories already on disk; that is
+    Mike's to remove.
+- **Affected components and source references:**
+  `work/atlas_mcp/atlas_mcp.py` — `open_catalog`,
+  `close_embed_worker`; `work/atlas_mcp/tagging.py` —
+  `open_catalog_readonly` docstring; `work/atlas_mcp/test_atlas_mcp.py` and
+  `test_tagging.py` — `temp_dir`, 20 converted sites,
+  `SimilarTest.tearDown`.
+- **Validation and revisit trigger:** `CatalogHandleTest` (3 tests) asserts
+  the directory can be **removed** with `ignore_errors` off — the
+  symptom, not the mechanism — after a tool call and after a read,
+  and that the handle is closed when the block ends. Measured at the suite
+  level, which is the fail-before/pass-after: the three suites grew
+  `%TEMP%` by 21 directories per run before (13 + 8) and by **0** after,
+  with 451 tests passing. Revisit if a new long-lived reader of the store
+  appears; it needs the same closing treatment.

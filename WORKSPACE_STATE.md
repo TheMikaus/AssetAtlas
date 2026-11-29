@@ -60,6 +60,14 @@ Playdate framework: N/A
   analyze clean. Version 1.10.29.
 - `a1b37b8` Adopted the new behaviour contract, `.claude/` agents/skills/rules,
   and continuity documents. Previous instructions kept as `CLAUDE.old.md`.
+- 2026-11-29 (later): 1.10.53 built and running (480,826 assets, `/health`
+  2 ms at idle), and the temp-directory leak fixed (HYG-001): `%TEMP%` held
+  5,889 `atlas-*` directories, 50.5 MB, oldest 2026-11-13. Cause was two
+  layered ones -- 20 of 24 mkdtemp sites never cleaned up, and the four
+  that tried were refused because `with` on a sqlite connection does not
+  close it. The three Python suites now grow `%TEMP%` by 0 per run (was
+  21), 451 tests passing. The existing 5,889 directories are still there:
+  Mike's to remove.
 - 2026-11-29: PR #4 opened for the five fixes below and green on CI
   (checkout bumped to v7 for the Node 20 deprecation, workflow_dispatch
   added so a branch without a pull request can still be built). Then the
@@ -215,6 +223,9 @@ Playdate framework: N/A
   100–400 MB, unmeasured.
 
 ## User Directives
+- 2026-11-29: "fix the temp directory leak" — approval for HYG-001.
+  Deleting the 5,889 directories already on disk was not asked for and was
+  not done.
 - 2026-11-29: "the actual filter should wait until the user has stopped
   typing before attempting to filter" — approval for PERF-005. Also:
   turn Auto-fix on for PR #4, which the app refused (see Problems).
@@ -254,6 +265,7 @@ Playdate framework: N/A
 - TAG-002 Accepted — the tagging strip reports the store, not this process.
 - PERF-004 Accepted — one list refresh per sweep of texture verdicts.
 - PERF-005 Accepted — typing-driven filters wait for the typist (400 ms).
+- HYG-001 Accepted — the catalog handle and the embedder's child are closed.
 - EMB-001 Accepted — embeddings in a flat file beside the catalog, not in it.
 - EMB-002 Accepted in principle — similarity search in a native helper.
 - EMB-003 Accepted on evidence — the texture-to-model link comes from

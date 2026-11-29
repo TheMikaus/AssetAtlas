@@ -14,6 +14,7 @@ import base64
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -30,6 +31,21 @@ import embedding_store
 import tag_assets
 import tag_images
 import tagging
+
+
+def temp_dir(prefix, register_cleanup):
+    """A temp directory that goes away when the test that made it does.
+
+    `register_cleanup` is `self.addCleanup` for a directory a single test
+    owns, or `cls.addClassCleanup` for one shared by a class; either runs
+    after the matching tearDown, so a store closed there is closed before
+    the files go. Removing them is not optional housekeeping: without it
+    this suite left 5,869 directories under %TEMP% (measured 2026-11-29),
+    one per class per run since November.
+    """
+    directory = tempfile.mkdtemp(prefix=prefix)
+    register_cleanup(shutil.rmtree, directory, ignore_errors=True)
+    return directory
 
 
 def models_present():
@@ -333,7 +349,7 @@ class ResumeTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.directory = tempfile.mkdtemp(prefix="atlas-tagging-test-")
+        self.directory = temp_dir("atlas-tagging-test-", self.addCleanup)
         self.store = embedding_store.EmbeddingStore.create(
             os.path.join(self.directory, "v.f32"),
             os.path.join(self.directory, "i.sqlite"),
@@ -389,7 +405,7 @@ class FailureRecordTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.directory = tempfile.mkdtemp(prefix="atlas-fail-test-")
+        self.directory = temp_dir("atlas-fail-test-", self.addCleanup)
         self.store = embedding_store.EmbeddingStore.create(
             os.path.join(self.directory, "v.f32"),
             os.path.join(self.directory, "i.sqlite"),
@@ -502,7 +518,7 @@ class ForceTest(unittest.TestCase):
                 " VALUES (?,?,?,?,'fbx','model',?,0,'[]')",
                 ("a%d" % index, name, "zip:p.zip::%s" % name,
                  "p/%s" % name, 100 + index))
-        self.directory = tempfile.mkdtemp(prefix="atlas-force-")
+        self.directory = temp_dir("atlas-force-", self.addCleanup)
         self.store = embedding_store.EmbeddingStore.create(
             os.path.join(self.directory, "v.f32"),
             os.path.join(self.directory, "i.sqlite"),
@@ -642,7 +658,7 @@ class InterruptedRunTest(unittest.TestCase):
     def setUp(self):
         import atlas_mcp
         self.atlas_mcp = atlas_mcp
-        self.directory = tempfile.mkdtemp(prefix="atlas-interrupt-test-")
+        self.directory = temp_dir("atlas-interrupt-test-", self.addCleanup)
         self.previous_db = atlas_mcp.DB_PATH
         atlas_mcp.DB_PATH = os.path.join(self.directory, "catalog.db")
 
@@ -1068,7 +1084,7 @@ class ServeProtocolTest(unittest.TestCase):
             return [[1.0] * atlas_embed.DIMS for _ in phrases]
 
     def setUp(self):
-        self.directory = tempfile.mkdtemp(prefix="atlas-serve-test-")
+        self.directory = temp_dir("atlas-serve-test-", self.addCleanup)
 
     def serve(self, lines, with_store=False):
         out = io.StringIO()
@@ -1257,7 +1273,7 @@ class FindSimilarTest(unittest.TestCase):
     def setUp(self):
         import atlas_mcp
         self.atlas_mcp = atlas_mcp
-        self.directory = tempfile.mkdtemp(prefix="atlas-similar-test-")
+        self.directory = temp_dir("atlas-similar-test-", self.addCleanup)
         self.previous_db = atlas_mcp.DB_PATH
         atlas_mcp.DB_PATH = os.path.join(self.directory, "catalog.db")
 
@@ -1275,6 +1291,10 @@ class FindSimilarTest(unittest.TestCase):
         connection.close()
 
     def tearDown(self):
+        # Before the directory goes: the worker is a child process holding
+        # this test's index open, and a handle on a file is a file Windows
+        # will not delete.
+        self.atlas_mcp.close_embed_worker()
         self.atlas_mcp.DB_PATH = self.previous_db
 
     def build_store(self):
@@ -1473,7 +1493,7 @@ class StoreRefreshTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.directory = tempfile.mkdtemp(prefix="atlas-refresh-")
+        self.directory = temp_dir("atlas-refresh-", self.addCleanup)
         self.vectors = os.path.join(self.directory, "v.f32")
         self.index = os.path.join(self.directory, "i.sqlite")
         writer = embedding_store.EmbeddingStore.create(
@@ -1573,7 +1593,7 @@ class SourceFilterTest(unittest.TestCase):
     def setUp(self):
         if _numpy is None:
             self.skipTest("numpy is not installed")
-        self.directory = tempfile.mkdtemp(prefix="atlas-source-filter-")
+        self.directory = temp_dir("atlas-source-filter-", self.addCleanup)
         self.store = embedding_store.EmbeddingStore.create(
             os.path.join(self.directory, "v.f32"),
             os.path.join(self.directory, "i.sqlite"),
@@ -1709,7 +1729,7 @@ class EmbedWorkerTest(unittest.TestCase):
     def setUp(self):
         import atlas_mcp
         self.atlas_mcp = atlas_mcp
-        self.directory = tempfile.mkdtemp(prefix="atlas-worker-")
+        self.directory = temp_dir("atlas-worker-", self.addCleanup)
         self.worker = atlas_mcp.EmbedWorker(
             os.path.join(self.directory, "v.f32"),
             os.path.join(self.directory, "i.sqlite"))
@@ -1933,7 +1953,7 @@ class ImageCandidateTest(unittest.TestCase):
 
     def test_the_work_list_reports_the_size_as_well(self):
         self.add("t", "T.png", "zip:p.zip::T.png", "png", "image", size=77)
-        directory = tempfile.mkdtemp(prefix="atlas-image-worklist-")
+        directory = temp_dir("atlas-image-worklist-", self.addCleanup)
         store = embedding_store.EmbeddingStore.create(
             os.path.join(directory, "v.f32"),
             os.path.join(directory, "i.sqlite"),
@@ -1969,7 +1989,7 @@ class ImageQueueIndependenceTest(unittest.TestCase):
             " type, size, ignored, tags_json)"
             " VALUES ('t','Hut_BC.png','zip:p.zip::Hut_BC.png',"
             "'Hut_BC.png','png','image',100,0,'[]')")
-        self.directory = tempfile.mkdtemp(prefix="atlas-image-queue-")
+        self.directory = temp_dir("atlas-image-queue-", self.addCleanup)
         self.store = embedding_store.EmbeddingStore.create(
             os.path.join(self.directory, "v.f32"),
             os.path.join(self.directory, "i.sqlite"),
@@ -2012,7 +2032,7 @@ class ImageReaderTest(unittest.TestCase):
     """Reading the bytes: one archive handle, and the cap checked first."""
 
     def setUp(self):
-        self.directory = tempfile.mkdtemp(prefix="atlas-image-reader-")
+        self.directory = temp_dir("atlas-image-reader-", self.addCleanup)
         self.first = os.path.join(self.directory, "one.zip")
         self.second = os.path.join(self.directory, "two.zip")
         with zipfile.ZipFile(self.first, "w") as archive:
@@ -2240,7 +2260,7 @@ class UndecodableOverTheWireTest(unittest.TestCase):
             import PIL  # noqa: F401
         except ImportError:
             self.skipTest("Pillow is not installed")
-        self.directory = tempfile.mkdtemp(prefix="atlas-undecodable-")
+        self.directory = temp_dir("atlas-undecodable-", self.addCleanup)
         self.vectors = os.path.join(self.directory, "v.f32")
         self.index = os.path.join(self.directory, "i.sqlite")
         embedding_store.EmbeddingStore.create(

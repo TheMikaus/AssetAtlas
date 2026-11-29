@@ -28,6 +28,11 @@ source in this workspace; the rest is still pending inspection.
     `model_id`, reserved) followed by `count × dims` float32, fixed stride.
   - `embeddings_index.sqlite` — `embedding_index(asset_id PRIMARY KEY, row,
     source, computed_ms)`.
+- Verified — `atlas_mcp.open_catalog()` is a context manager that closes
+  the handle when the block ends, and `close_embed_worker()` stops the child
+  bound to a store. Both exist because an open handle on Windows blocks
+  deletion of the file; see DECISIONS.md HYG-001. Anything that moves the
+  store under a running process has to call the second.
 - `source` distinguishes a vector derived from a **render** of the model's
   geometry from one derived from a **texture** the model references.
 - Verified — the values written are `render` (48,148 rows) and `image`
