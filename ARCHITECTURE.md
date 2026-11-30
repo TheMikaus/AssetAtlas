@@ -126,6 +126,17 @@ Kept separate from the above on purpose. Nothing below exists in source.
   each with its own timer; emptying either box applies at once. See
   DECISIONS.md PERF-005, and do not confuse it with `ListRefreshCoalescer`
   (PERF-004), which coalesces background verdicts instead.
+- Verified — a change to an asset that does not change the
+  catalog no longer re-derives the lists. `AssetListView` holds a byte per
+  asset for membership and each row's display position, and patches the one
+  row a change affects: 4.0 ms per changed asset against 1,415 ms for the
+  pair of derivations it replaces, measured on the 480,826-asset catalog
+  (2026-11-30). The predicate lives in `AssetFilterPass` so the pass and the
+  patch run the same function, and `collapseAssetVersions` still does the
+  collapse. A burst is spliced in when small and merged in one pass when
+  large, at `defaultRowSpliceLimit`. `type` sort mode is excluded, because
+  there the order itself is derived from what changes. See DECISIONS.md
+  PERF-006.
 
 ## Interfaces and dependencies
 - Verified: `embedding_store.py` uses the standard library only (`array`,

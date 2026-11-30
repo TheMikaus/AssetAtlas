@@ -60,6 +60,16 @@ Playdate framework: N/A
   analyze clean. Version 1.10.29.
 - `a1b37b8` Adopted the new behaviour contract, `.claude/` agents/skills/rules,
   and continuity documents. Previous instructions kept as `CLAUDE.old.md`.
+- 2026-11-30: incremental filtering (PERF-006), both steps Mike approved.
+  Step 1 lifted the filter predicate out of its closure into
+  `AssetFilterPass`, unchanged. Step 2 added `AssetListView`, which patches
+  the row a change affects instead of re-deriving both lists: 4.0 ms per
+  changed asset against 1,415 ms, measured on the real catalog. A burst is
+  spliced when small and merged in one pass when large, at a crossover
+  measured at about five changed assets. `flutter analyze` clean,
+  `flutter test` 922 passed / 40 skipped / 0 failed. The lists are no
+  longer rebuilt for a verdict, so PERF-004's coalescer and PERF-005's
+  debounce now cap something cheap rather than something expensive.
 - 2026-11-29 (later): 1.10.53 built and running (480,826 assets, `/health`
   2 ms at idle), and the temp-directory leak fixed (HYG-001): `%TEMP%` held
   5,889 `atlas-*` directories, 50.5 MB, oldest 2026-11-13. Cause was two
@@ -186,11 +196,13 @@ Playdate framework: N/A
   1.10.51 could report it, which is what OBS-001 is for. If a block is
   reported again, read `logs/asset_atlas_fbx.log` for "UI thread blocked for"
   and the stage tally on that line.
-- A single list refresh still costs about 1.3 s of UI thread (two filter
-  passes and two collapses over 480,826 assets) and PERF-004 only caps how
-  often one happens. Incremental filtering -- updating the rows a changed
-  asset affects rather than re-deriving the list -- is the real answer and is
-  unstarted.
+- **Fixed** (PERF-006, 2026-11-30): a list refresh cost 1,415 ms of UI
+  thread and a change to one asset paid all of it. It now patches the row
+  that change affects, at 4.0 ms per changed asset. What is left is a floor:
+  a burst large enough to take the single-pass path costs 23.9 ms whatever
+  it carries, because that path rebuilds two 360,814-entry lists. A
+  structure with cheap insertion would remove it; nothing suggests it is
+  worth that yet.
 - Animated frames are still rasterised on the UI isolate, by design: the
   worker would need the geometry every frame. The real fix is to send it the
   posed positions instead and is not done.
@@ -223,6 +235,10 @@ Playdate framework: N/A
   100–400 MB, unmeasured.
 
 ## User Directives
+- 2026-11-30: "do both steps, you have approval to run tests" — approval
+  for PERF-006, both steps of the plan, and for running `flutter analyze`,
+  `flutter test` and the real-catalog benchmark. No app build was asked for:
+  1.10.53 is still the built binary.
 - 2026-11-29: "fix the temp directory leak" — approval for HYG-001.
   Deleting the 5,889 directories already on disk was not asked for and was
   not done.
@@ -266,6 +282,7 @@ Playdate framework: N/A
 - PERF-004 Accepted — one list refresh per sweep of texture verdicts.
 - PERF-005 Accepted — typing-driven filters wait for the typist (400 ms).
 - HYG-001 Accepted — the catalog handle and the embedder's child are closed.
+- PERF-006 Accepted — a changed asset patches the list instead of re-deriving it.
 - EMB-001 Accepted — embeddings in a flat file beside the catalog, not in it.
 - EMB-002 Accepted in principle — similarity search in a native helper.
 - EMB-003 Accepted on evidence — the texture-to-model link comes from

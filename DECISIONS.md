@@ -784,3 +784,90 @@ Record significant **approved** decisions; do not confuse proposals with impleme
   `%TEMP%` by 21 directories per run before (13 + 8) and by **0** after,
   with 451 tests passing. Revisit if a new long-lived reader of the store
   appears; it needs the same closing treatment.
+
+## PERF-006 — Patch the list the change touches, not the whole list (Accepted, 2026-11-30)
+
+- **Context:** four things change an asset without changing the catalog —
+  an FBX classification, a texture verdict, an ignore toggle, a model
+  import — and each one threw both derived lists away. Rebuilding them
+  is a filter pass and a collapse over every asset, twice: measured on the
+  480,826-asset catalog on 2026-11-30, 899 ms for the unqueried list
+  (360,814 rows) and 515 ms for a queried one, so **1,415 ms of UI thread
+  per change**. PERF-004 caps how often that happens; it does not make it
+  cheap. All four callers already knew exactly which assets had changed and
+  discarded that.
+- **Decision and rationale:** `AssetListView` holds the state a patch needs
+  — a byte per asset saying whether it passed (480 KB, against the tens
+  of megabytes a set of ids costs) and the display position of each row,
+  ascending and so searchable. A change re-asks the predicate of the changed
+  asset only, works out its group's row from `TwinIndex`, and edits that one
+  row. **4.0 ms** per changed asset, 378x cheaper than a refresh.
+  - The predicate was lifted out of its closure first, into
+    `AssetFilterPass`, so the whole-catalog pass and the patch ask the same
+    question of an asset by running the same function. Two copies of a
+    predicate that long would drift.
+  - The derivation itself is unchanged: `collapseAssetVersions` still does
+    the collapse, so grouping has one implementation. What the view adds is
+    the state needed to undo and redo one row of it.
+  - A burst is staged whole and then applied, because the cost of changing a
+    row is not finding it but moving the tail of the list. Two ways to apply
+    it, chosen by size, both measured on 360,814 rows:
+
+        assets changed   splicing   one pass
+                     1     6.1 ms    24.8 ms
+                     2    10.3 ms    24.0 ms
+                     4    19.3 ms    22.6 ms
+                     6    28.5 ms    23.6 ms
+                   100   449.8 ms    23.9 ms
+
+    They meet at about five changed assets, which is `defaultRowSpliceLimit`
+    = 6 staged edits. An ignore toggle splices; a coalesced sweep of
+    verdicts takes the single pass.
+- **Tradeoffs / risks:**
+  - Two code paths through a patch, and a patched list that could drift from
+    what the filters say. Both are answered the same way: every property is
+    asserted of both paths, against a full re-derivation, after every
+    change.
+  - `AssetItem.sortSlot` is a cached position, true only for the list the
+    view was derived from. Trusted only after an identity check
+    (`identical(_ordered[slot], asset)`), which costs nothing and catches a
+    re-sort; a view that fails it refuses the patch and the caller
+    re-derives.
+  - In `type` sort mode the order itself comes from `effectiveType`, which a
+    classification changes, so `_applyAssetChanges` refuses there and the
+    sorted list is rebuilt. Missing that would have mis-ordered the list in
+    one mode only.
+  - The pass is rebuilt per patch rather than kept, because
+    `_applyModelKinds` calls `resetRigIndex()` and a pass holding the old
+    index would answer with it.
+  - A patch that cannot finish marks the view and returns false, and the
+    caller falls back to `_invalidateAssetViews()` — which is what used
+    to happen every time. Nothing crashes, and nothing shows a wrong list.
+  - About 7 MB per view of row positions and membership, two views, on a
+    process already holding 480,826 assets.
+  - Not addressed: the single pass is 23.9 ms whatever it carries, because
+    it rebuilds two 360,814-entry lists. A structure with cheap insertion
+    would remove that floor, and is a much larger change.
+- **Affected components and source references:**
+  `work/asset_atlas_native/lib/main.dart` — `AssetFilterPass`,
+  `AssetListView`, `defaultRowSpliceLimit`, `_CatalogScreenState._cacheKeyFor`,
+  `_filterPassFor`, `_assetsMatching`, `_applyAssetChanges`,
+  `_applyOrInvalidate`, `_pendingListChanges`, `TwinIndex.groupFor`,
+  `AssetItem.sortSlot`; the four callers `_applyModelKinds`,
+  `_validateModelTexture`, the `referencedByModel` sweep, and the ignore
+  toggle.
+- **Validation and revisit trigger:**
+  `test/incremental_filter_test.dart` — 18 tests, every one of them run
+  through both paths: 200 single ignore toggles, 150 random bursts of one to
+  six assets, a sweep of texture verdicts arriving one at a time, a group
+  emptied and brought back, the shown file of a group hidden, and the two
+  refusals. The property asserted after every change is that the patched
+  list equals a full derivation, row for row and member for member. Checked
+  by mutation: making a group sit at its last member fails 5 of them, and
+  making an equal-rank tie pick the last file fails 4.
+  `test/incremental_filter_cost_test.dart` (`@Tags(['benchmark'])`, reads the
+  real catalog read-only) is where every number above comes from. Exact
+  commands and counts: `flutter analyze` — No issues found;
+  `flutter test` — 922 passed, 40 skipped, 0 failed. Revisit if the 23.9 ms
+  floor on a large burst starts showing, or if a fifth thing starts
+  mutating an asset in place without reporting which.
