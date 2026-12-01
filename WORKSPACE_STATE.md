@@ -60,6 +60,14 @@ Playdate framework: N/A
   analyze clean. Version 1.10.29.
 - `a1b37b8` Adopted the new behaviour contract, `.claude/` agents/skills/rules,
   and continuity documents. Previous instructions kept as `CLAUDE.old.md`.
+- 2026-12-01: 1.10.54 built and verified running, on Mike's instruction.
+  `flutter build windows --release` in 94.9 s, exit 0. The binary launched,
+  wrote its bridge descriptor at version 1.10.54, and `/health` reported
+  480,826 assets: 4,286 ms on the first call (during catalog load) and 6 ms
+  at idle 45 s later, still serving. That the rows on screen are right is
+  covered by tests, not by this check: the release build writes no FBX log
+  and the bridge has no list route, so nothing observable reports what the
+  list rendered.
 - 2026-11-30: incremental filtering (PERF-006), both steps Mike approved.
   Step 1 lifted the filter predicate out of its closure into
   `AssetFilterPass`, unchanged. Step 2 added `AssetListView`, which patches
@@ -235,10 +243,14 @@ Playdate framework: N/A
   100–400 MB, unmeasured.
 
 ## User Directives
+- 2026-12-01: "bump to 1.10.54 and build it, if it is working, commit and
+  push changes" — approval for the version bump, the release build,
+  and the commit and push. Done: 1.10.54+70, built, verified over the
+  bridge, pushed.
 - 2026-11-30: "do both steps, you have approval to run tests" — approval
   for PERF-006, both steps of the plan, and for running `flutter analyze`,
-  `flutter test` and the real-catalog benchmark. No app build was asked for:
-  1.10.53 is still the built binary.
+  `flutter test` and the real-catalog benchmark. No app build was asked for
+  at the time; 1.10.54 was built the next day on a separate instruction.
 - 2026-11-29: "fix the temp directory leak" — approval for HYG-001.
   Deleting the 5,889 directories already on disk was not asked for and was
   not done.

@@ -183,7 +183,7 @@ const zipArchiveIdleTimeout = Duration(seconds: 5);
 /// Not const only so tests can shrink it and watch eviction happen without
 /// writing half a gigabyte of fixtures. Nothing in the app assigns to it.
 var maxTextureBitmapCacheBytes = 512 * 1024 * 1024;
-const appVersion = '1.10.53';
+const appVersion = '1.10.54';
 const _maxConcurrentModelValidations = 3;
 
 /// How many chunks are classified at once.
