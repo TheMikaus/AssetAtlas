@@ -183,7 +183,7 @@ const zipArchiveIdleTimeout = Duration(seconds: 5);
 /// Not const only so tests can shrink it and watch eviction happen without
 /// writing half a gigabyte of fixtures. Nothing in the app assigns to it.
 var maxTextureBitmapCacheBytes = 512 * 1024 * 1024;
-const appVersion = '1.10.51';
+const appVersion = '1.10.54';
 const _maxConcurrentModelValidations = 3;
 
 /// How many chunks are classified at once.
@@ -225,6 +225,79 @@ void fbxLog(String message) {
     ).writeAsStringSync(line, mode: FileMode.append, flush: false);
   } catch (_) {
     // Console logs still provide diagnostics if file logging is unavailable.
+  }
+}
+
+/// What the UI isolate has been doing, for [UiStallWatchdog].
+///
+/// One count per call of a stage that can take hundreds of milliseconds, not
+/// one per asset: the point is to name the work, not to measure it. Globals
+/// are per isolate, so a worker isolate rasterising a frame never lands in
+/// the window's tally.
+final uiStageCounts = <String, int>{};
+
+void countUiStage(String stage) {
+  uiStageCounts[stage] = (uiStageCounts[stage] ?? 0) + 1;
+}
+
+/// The stages in [counts], busiest first: `sort x2, filter x4`.
+String describeUiStages(Map<String, int> counts) {
+  if (counts.isEmpty) return 'nothing instrumented ran';
+  final stages = counts.keys.toList()
+    ..sort((a, b) {
+      final byCount = counts[b]!.compareTo(counts[a]!);
+      return byCount != 0 ? byCount : a.compareTo(b);
+    });
+  return [for (final stage in stages) '$stage x${counts[stage]}'].join(', ');
+}
+
+/// A gap this long between timer ticks means the event loop stopped turning.
+///
+/// 750 ms is well past a slow frame and well short of the seconds that ruin
+/// a window.
+const uiStallThresholdMs = 750;
+
+/// The line to log for a [gapMs] gap between ticks, or null if it was
+/// ordinary.
+///
+/// A blocked UI isolate cannot drain a subprocess pipe, answer the bridge or
+/// draw: a model load behind one takes as long as the block, because the
+/// importer fills its 64 KB stdout pipe and then waits for a reader that is
+/// not running. Which stage froze the window cost a whole session to guess
+/// at, so it is measured here instead.
+String? uiStallReport(int gapMs, Map<String, int> counts) {
+  if (gapMs < uiStallThresholdMs) return null;
+  return 'UI thread blocked for $gapMs ms; ${describeUiStages(counts)}';
+}
+
+/// Logs what ran whenever the event loop stops turning.
+///
+/// The lateness of this timer's own tick is the measurement: nothing else on
+/// the UI isolate can report a block, because a blocked isolate cannot run
+/// the reporter either.
+class UiStallWatchdog {
+  UiStallWatchdog._();
+
+  static Timer? _timer;
+  static var _last = DateTime.now();
+
+  static void start() {
+    if (_timer != null) return;
+    _last = DateTime.now();
+    uiStageCounts.clear();
+    _timer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      final now = DateTime.now();
+      final gapMs = now.difference(_last).inMilliseconds;
+      _last = now;
+      final report = uiStallReport(gapMs, uiStageCounts);
+      if (report != null) fbxLog(report);
+      uiStageCounts.clear();
+    });
+  }
+
+  static void stop() {
+    _timer?.cancel();
+    _timer = null;
   }
 }
 
@@ -448,6 +521,13 @@ class _CatalogScreenState extends State<CatalogScreen> {
     );
     _tagQueue = queue;
     await queue.start(scope);
+    if (mounted) unawaited(_loadTaggedCounts());
+  }
+
+  Future<void> _loadTaggedCounts() async {
+    final counts = await readTaggedCounts(db.catalogDirectory);
+    if (!mounted || counts == null) return;
+    setState(() => _taggedCounts = counts);
   }
 
   Future<void> _rescanAllSources({bool force = false}) async {
@@ -477,7 +557,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
   String? _lastSelectionAnchorId;
   String? folderFilter;
   final expandedFolders = <String>{};
-  Timer? _searchDebounce;
+  final TypingDebouncer _searchDebounce = TypingDebouncer();
+  final TypingDebouncer _folderFilterDebounce = TypingDebouncer();
   ScanHandle? _activeScan;
 
   /// Visual tagging, running behind everything else.
@@ -488,13 +569,37 @@ class _CatalogScreenState extends State<CatalogScreen> {
   TagProgress _tagProgress = const TagProgress(state: TagState.idle);
   String? _tagUnavailable;
 
+  /// What earlier runs left in the store, read once at startup and again
+  /// when a run ends.
+  TaggedCounts? _taggedCounts;
+
+  /// Redraws the list for a burst of background verdicts once.
+  late final ListRefreshCoalescer _listRefresh = ListRefreshCoalescer(
+    onRefresh: () {
+      if (!mounted) return;
+      final changed = _pendingListChanges.toList();
+      _pendingListChanges.clear();
+      setState(() => _applyOrInvalidate(changed));
+    },
+  );
+
+  /// The assets a coalesced refresh has to account for. Identity, not id:
+  /// these are the objects the list is holding.
+  final _pendingListChanges = <AssetItem>{};
+
+  /// Patch the lists for [changed], or re-derive them if that is not
+  /// possible. Call inside [setState].
+  void _applyOrInvalidate(Iterable<AssetItem> changed) {
+    if (!_applyAssetChanges(changed)) _invalidateAssetViews();
+  }
+
   /// Bumped whenever something that affects filtering changes without the
   /// catalog itself changing: an ignore toggle, a texture validation result, an
   /// FBX classification.
   int _listEpoch = 0;
   List<AssetItem>? _sortedCache;
   String? _sortedCacheKey;
-  CollapsedAssets? _filteredCache;
+  AssetListView? _filteredCache;
   String? _filteredCacheKey;
   List<FolderNode>? _folderRootsCache;
   int _folderRootsRevision = -1;
@@ -536,6 +641,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
       // is. Not in tests: binding a port is not a widget test's business.
       AtlasBridge.instance.bindCatalog(() => assets);
       unawaited(AtlasBridge.instance.start());
+      UiStallWatchdog.start();
+      unawaited(_loadTaggedCounts());
     } else {
       loadingPersisted = false;
     }
@@ -699,143 +806,111 @@ class _CatalogScreenState extends State<CatalogScreen> {
     store: _storeFiltered,
   );
 
-  CollapsedAssets? _unqueriedCache;
+  AssetListView? _unqueriedCache;
   String? _unqueriedCacheKey;
-  void _storeUnqueried(CollapsedAssets value, String key) {
+  void _storeUnqueried(AssetListView value, String key) {
     _unqueriedCache = value;
     _unqueriedCacheKey = key;
   }
 
-  void _storeFiltered(CollapsedAssets value, String key) {
+  void _storeFiltered(AssetListView value, String key) {
     _filteredCache = value;
     _filteredCacheKey = key;
   }
 
+  /// What a derived list is valid for: everything the predicate reads that
+  /// is not a field of the asset it is reading.
+  String _cacheKeyFor(String query) => [
+    query.trim().toLowerCase(),
+    typeFilter,
+    rigFilter,
+    AnimationCharacter.instance.rigFamily ?? '',
+    AnimationCharacter.instance.rigSignature ?? '',
+    // The character's own path, because an unnamed rig is matched by the
+    // container it shipped in rather than by its family name.
+    AnimationCharacter.instance.path.value ?? '',
+    modelTextureFilter,
+    hideIgnored,
+    hideZipAssets,
+    collapseVersions,
+    folderFilter ?? '',
+    sortMode.name,
+    catalogRevision,
+    _listEpoch,
+  ].join('|');
+
+  /// The membership test for the filters as they stand.
+  ///
+  /// Built here and nowhere else, so the whole-catalog pass and anything
+  /// that asks the same question of a single asset cannot answer it
+  /// differently.
+  AssetFilterPass _filterPassFor(String query) => AssetFilterPass.build(
+    query: query,
+    typeFilter: typeFilter,
+    rigFilter: rigFilter,
+    modelTextureFilter: modelTextureFilter,
+    hideIgnored: hideIgnored,
+    hideZipAssets: hideZipAssets,
+    folderFilter: folderFilter,
+    characterRig: AnimationCharacter.instance.rigFamily,
+    characterSignature: AnimationCharacter.instance.rigSignature,
+    // The character's own path, because an unnamed rig is matched by the
+    // container it shipped in rather than by its family name.
+    characterPath: AnimationCharacter.instance.path.value,
+    catalog: assets,
+    ordered: sortedAssets,
+    rigBonesBySignature: rigBonesBySignature,
+    modelHasValidTextures: modelHasValidTextures,
+    onNeedsModelKind: (asset) => _scheduleModelKindClassification([asset]),
+    onNeedsTextureValidation: (asset) =>
+        _scheduleModelTextureValidation([asset]),
+  );
+
   CollapsedAssets _assetsMatching({
     required String query,
-    required CollapsedAssets? cache,
+    required AssetListView? cache,
     required String? cachedKey,
-    required void Function(CollapsedAssets, String) store,
+    required void Function(AssetListView, String) store,
   }) {
-    final parsed = parseAssetQuery(query);
-    final cacheKey = [
-      query.trim().toLowerCase(),
-      typeFilter,
-      rigFilter,
-      AnimationCharacter.instance.rigFamily ?? '',
-      AnimationCharacter.instance.rigSignature ?? '',
-      // The character's own path, because an unnamed rig is matched by the
-      // container it shipped in rather than by its family name.
-      AnimationCharacter.instance.path.value ?? '',
-      modelTextureFilter,
-      hideIgnored,
-      hideZipAssets,
-      collapseVersions,
-      folderFilter ?? '',
-      sortMode.name,
-      catalogRevision,
-      _listEpoch,
-    ].join('|');
-    if (cache != null && cachedKey == cacheKey) return cache;
+    final cacheKey = _cacheKeyFor(query);
+    if (cache != null && cachedKey == cacheKey) return cache.collapsed;
 
-    // Bones beat family names wherever both rigs are known. The index is
-    // built once per catalog, not once per pass.
-    final rigIndex = rigFilter == 'compatible'
-        ? rigIndexFor(assets, rigBonesBySignature)
-        : null;
-    final characterSignature = AnimationCharacter.instance.rigSignature;
+    final view = AssetListView.derive(
+      ordered: sortedAssets,
+      pass: _filterPassFor(query),
+      collapse: collapseVersions,
+      // Lazily, because the index is a walk of the catalog and only a patch
+      // of a collapsed list ever needs it.
+      groupFor: (twinKey) => twinIndexFor(assets).groupFor(twinKey),
+    );
+    store(view, cacheKey);
+    return view.collapsed;
+  }
 
-    // Only an unnamed rig needs this, and finding it is a scan of the
-    // catalog, so it is done once per filter pass and only when it can
-    // matter -- never per asset, and never for the three named families.
-    String? characterContainer;
-    if (rigFilter == 'compatible' &&
-        rigFamilyByName(AnimationCharacter.instance.rigFamily) ==
-            RigFamily.other) {
-      final chosen = AnimationCharacter.instance.path.value;
-      if (chosen != null) {
-        final key = normalizePathKey(chosen);
-        for (final asset in sortedAssets) {
-          if (normalizePathKey(asset.path) == key) {
-            characterContainer = assetContainerKey(asset);
-            break;
-          }
-        }
-      }
+  /// Patches the derived lists for assets whose own fields changed, rather
+  /// than throwing the lists away.
+  ///
+  /// Returns false when it cannot, and the caller falls back to
+  /// [_invalidateAssetViews]. Both lists move together or neither does: a
+  /// half-patched pair would show a count that does not match its rows.
+  bool _applyAssetChanges(Iterable<AssetItem> changed) {
+    if (changed.isEmpty) return true;
+    // In `type` sort mode the order itself is derived from effectiveType,
+    // which a classification changes, so what has to be rebuilt there is the
+    // sorted list and not just the rows drawn from it.
+    if (sortMode == AssetSortMode.type) return false;
+    final filtered = _filteredCache;
+    final unqueried = _unqueriedCache;
+    if (filtered == null || unqueried == null) return false;
+    if (_filteredCacheKey != _cacheKeyFor(query)) return false;
+    if (_unqueriedCacheKey != _cacheKeyFor('')) return false;
+    if (!filtered.canApply(changed) || !unqueried.canApply(changed)) {
+      return false;
     }
-
-    final matches = sortedAssets.where((asset) {
-      // A query that cannot be read matches nothing, rather than matching
-      // everything: the box says what is wrong with it, and a list that
-      // quietly ignored the scoping would be worse than an empty one.
-      if (!parsed.isValid) return false;
-      if (hideIgnored && asset.ignored) return false;
-      if (folderFilter != null &&
-          !isUnderFolder(asset.relativePath, folderFilter!)) {
-        return false;
-      }
-      if (hideZipAssets && isZipVirtualPath(asset.path)) return false;
-      if (typeFilter == 'character') {
-        // Needs the same probe as the animation filter, for the same reason:
-        // only a parse can say whether a mesh has bones.
-        if (asset.type == 'model' && asset.ext == 'fbx') {
-          if (asset.rigFamily == null) {
-            _scheduleModelKindClassification([asset]);
-            return false;
-          }
-        }
-        if (!assetIsCharacterModel(asset)) return false;
-      } else if (typeFilter == 'animation') {
-        // A parse is still the authority, and is still asked for. But the
-        // list no longer waits on it: effectiveType falls back to the folder
-        // name, so a rescan that empties modelKind no longer empties this
-        // filter. Before this, it showed nothing and queued 34,801 probes.
-        if (asset.type == 'model' &&
-            asset.ext == 'fbx' &&
-            asset.modelKind == null) {
-          _scheduleModelKindClassification([asset]);
-        }
-        if (asset.effectiveType != 'animation') return false;
-      } else if (typeFilter != 'all' && asset.effectiveType != typeFilter) {
-        return false;
-      }
-      if (!assetPassesRigFilter(
-        asset: asset,
-        rigFilter: rigFilter,
-        characterRig: AnimationCharacter.instance.rigFamily,
-        characterContainer: characterContainer,
-        characterSignature: characterSignature,
-        rigIndex: rigIndex,
-      )) {
-        return false;
-      }
-      if (asset.type == 'model' && modelTextureFilter != 'all') {
-        final hasValid = modelHasValidTextures[asset.id];
-        if (hasValid == null) {
-          _scheduleModelTextureValidation([asset]);
-          return false;
-        } else if (modelTextureFilter == 'valid' && !hasValid) {
-          return false;
-        } else if (modelTextureFilter == 'missing' && hasValid) {
-          return false;
-        }
-      }
-      if (parsed.isEmpty) return true;
-      return assetMatchesQuery(parsed, asset.queryValue);
-    }).toList();
-
-    // One row per model, where the user has asked for that. Done after
-    // filtering rather than before it, so a filter still sees every file:
-    // "characters with no texture" means the files, and only the rows the
-    // answer is shown as are collapsed.
-    final result = collapseVersions
-        ? collapseAssetVersions(matches)
-        : CollapsedAssets(
-            rows: List<AssetItem>.unmodifiable(matches),
-            membersById: const {},
-          );
-    store(result, cacheKey);
-    return result;
+    // Rebuilt rather than kept, because a classification resets the rig
+    // index and a pass holding the old one would answer with it.
+    final applied = filtered.applyChanges(changed, _filterPassFor(query));
+    return unqueried.applyChanges(changed, _filterPassFor('')) && applied;
   }
 
   /// Invalidate the memoised list after a change that filtering depends on.
@@ -967,6 +1042,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
   }) {
     if (kinds.isEmpty) return;
     final byId = {for (final asset in assets) asset.id: asset};
+    final classified = <AssetItem>[];
     for (final entry in kinds.entries) {
       final decoded = FbxClassification.decode(entry.value);
       final asset = byId[entry.key];
@@ -974,6 +1050,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
         asset.modelKind = decoded.kind;
         asset.rigFamily = decoded.rig;
         asset.rigSignature = decoded.signature;
+        classified.add(asset);
       }
       final signature = decoded.signature;
       if (signature != null && decoded.bones.isNotEmpty) {
@@ -988,7 +1065,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
     _modelKindClassified += kinds.length;
 
     setState(() {
-      _invalidateAssetViews();
+      _applyOrInvalidate(classified);
       status = ScanStatus(
         'Classifying FBX content',
         '$completed of $total read',
@@ -1010,6 +1087,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
         batch.add(_modelValidationQueue.removeFirst());
       }
       await Future.wait(batch.map(_validateModelTexture));
+      if (!mounted) break;
     }
     _processingModelValidationQueue = false;
   }
@@ -1034,10 +1112,13 @@ class _CatalogScreenState extends State<CatalogScreen> {
     }
 
     if (mounted) {
-      setState(() {
-        modelHasValidTextures[asset.id] = hasValidTexture;
-        _invalidateAssetViews();
-      });
+      // The verdict lands at once; the redraw it implies is collected with
+      // the rest of the sweep's. One refresh per verdict meant a filter pass
+      // and a collapse over the whole catalog per file, which is what pinned
+      // the UI thread for 46 minutes with the texture filter on.
+      modelHasValidTextures[asset.id] = hasValidTexture;
+      _pendingListChanges.add(asset);
+      _listRefresh.request();
     }
     _modelValidationInFlight.remove(asset.id);
   }
@@ -1045,10 +1126,13 @@ class _CatalogScreenState extends State<CatalogScreen> {
   @override
   void dispose() {
     _activeScan?.cancel();
-    _searchDebounce?.cancel();
+    _searchDebounce.cancel();
+    _folderFilterDebounce.cancel();
     searchController.dispose();
     folderFilterController.dispose();
     unawaited(AtlasBridge.instance.stop());
+    UiStallWatchdog.stop();
+    _listRefresh.cancel();
     super.dispose();
   }
 
@@ -1630,17 +1714,37 @@ class _CatalogScreenState extends State<CatalogScreen> {
     _activateAsset(visible[nextIndex]);
   }
 
-  /// A scan of 48k assets costs tens of milliseconds, so run it when typing
-  /// pauses rather than on every character.
+  /// Filters once typing stops, not once per character.
+  ///
+  /// The pass this starts costs 485 ms over the catalog, plus 198 ms to
+  /// collapse, and it runs on the UI thread -- so one started mid-word
+  /// blocks the keystrokes that follow it. See [typingPauseMs].
   void _onSearchChanged(String value) {
-    _searchDebounce?.cancel();
     if (value.isEmpty) {
-      setState(() => query = '');
+      // Nothing to wait for: an empty query is the list the box showed
+      // before anything was typed, and that pass is still cached.
+      _searchDebounce.runNow(() => setState(() => query = ''));
       return;
     }
-    _searchDebounce = Timer(const Duration(milliseconds: 120), () {
+    _searchDebounce.run(() {
       if (!mounted) return;
       setState(() => query = value);
+    });
+  }
+
+  /// The folder box filters a tree of 20,655 folders, walked and rebuilt
+  /// per keystroke. Same treatment, and its own timer: a keystroke in one
+  /// box must not cancel the pass the other box is waiting on.
+  void _onFolderFilterChanged(String value) {
+    if (value.isEmpty) {
+      _folderFilterDebounce.runNow(
+        () => setState(() => folderTreeFilter = ''),
+      );
+      return;
+    }
+    _folderFilterDebounce.run(() {
+      if (!mounted) return;
+      setState(() => folderTreeFilter = value);
     });
   }
 
@@ -1658,15 +1762,17 @@ class _CatalogScreenState extends State<CatalogScreen> {
       if (used.isEmpty) return;
 
       final newlyMarked = <String>[];
+      final marked = <AssetItem>[];
       for (final asset in assets) {
         if (asset.referencedByModel) continue;
         if (used.contains(normalizePathKey(asset.path))) {
           asset.referencedByModel = true;
           newlyMarked.add(asset.id);
+          marked.add(asset);
         }
       }
       if (newlyMarked.isEmpty || !mounted) return;
-      setState(_invalidateAssetViews);
+      setState(() => _applyOrInvalidate(marked));
       _persistInBackground(() => db.markAssetsReferencedByModel(newlyMarked));
     } catch (_) {
       // A model that will not import tells us nothing about textures.
@@ -1734,7 +1840,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
         item.ignored = ignored;
         changed.add(item);
       }
-      _invalidateAssetViews();
+      _applyOrInvalidate(changed);
     });
     // One UPDATE per changed asset, not a rewrite of the whole catalog.
     _persistInBackground(() async {
@@ -1872,8 +1978,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                       onRemoveSource: removeSource,
                       folderFilter: folderTreeFilter,
                       folderFilterController: folderFilterController,
-                      onFolderFilterChanged: (value) =>
-                          setState(() => folderTreeFilter = value),
+                      onFolderFilterChanged: _onFolderFilterChanged,
                       catalogRulesStale: catalogRulesStale,
                       onRescanAll: _rescanAllSources,
                       onForceRescanAll: () =>
@@ -1961,6 +2066,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
               VisualTaggingStrip(
                 progress: _tagProgress,
                 unavailable: _tagUnavailable,
+                tagged: _taggedCounts,
                 mode: _taggingMode,
                 onModeChanged: (mode) => unawaited(_setTaggingMode(mode)),
                 onPause: () => _tagQueue?.pause(),
@@ -3510,6 +3616,7 @@ Future<ui.Image?> renderModelThumbnail(
   List<AssetItem> allAssets = const [],
   int size = ModelThumbnailCache.size,
 }) async {
+  countUiStage('thumbnail');
   final mesh = await MeshLoadCache.load(asset, allAssets: allAssets);
   if (mesh.isAnimationOnly || mesh.faces.isEmpty) return null;
 
@@ -5199,6 +5306,21 @@ class SkeletonPlayer extends StatefulWidget {
   State<SkeletonPlayer> createState() => _SkeletonPlayerState();
 }
 
+/// Which frame of a [frameCount]-frame clip at [frameRate] is showing
+/// after [elapsed] of playback.
+///
+/// Top level and pure so the playback rate can be tested without a window.
+int animationFrameAt(
+  Duration elapsed, {
+  required int frameCount,
+  required double frameRate,
+}) {
+  if (frameCount <= 1) return 0;
+  final rate = frameRate <= 0 ? 30.0 : frameRate;
+  // Loop: a locomotion clip is meant to be watched repeatedly.
+  return ((elapsed.inMicroseconds / 1e6) * rate).floor() % frameCount;
+}
+
 class _SkeletonPlayerState extends State<SkeletonPlayer>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker;
@@ -5243,6 +5365,14 @@ class _SkeletonPlayerState extends State<SkeletonPlayer>
     super.initState();
     _ticker = createTicker((elapsed) {
       if (!_playing) return;
+      // A 30 fps clip on a 60 Hz display puts every second tick on the frame
+      // already drawn, and redrawing it is not free: the build skins every
+      // vertex of the character and then rasterises the whole pane, both on
+      // this isolate. Let the clock run on without a rebuild instead.
+      if (_frameAt(elapsed) == _frame) {
+        _elapsed = elapsed;
+        return;
+      }
       setState(() => _elapsed = elapsed);
     })..start();
     // The outfit can change while a clip is open -- a helmet put on in the
@@ -5423,15 +5553,13 @@ class _SkeletonPlayerState extends State<SkeletonPlayer>
     super.dispose();
   }
 
-  int get _frame {
-    final count = widget.skeleton.frameCount;
-    if (count <= 1) return 0;
-    final rate = widget.skeleton.frameRate <= 0
-        ? 30.0
-        : widget.skeleton.frameRate;
-    // Loop: a locomotion clip is meant to be watched repeatedly.
-    return ((_elapsed.inMicroseconds / 1e6) * rate).floor() % count;
-  }
+  int get _frame => _frameAt(_elapsed);
+
+  int _frameAt(Duration elapsed) => animationFrameAt(
+    elapsed,
+    frameCount: widget.skeleton.frameCount,
+    frameRate: widget.skeleton.frameRate,
+  );
 
   /// Parks playback on one frame. Scrubbing implies pausing.
   void _seek(int frame) {
@@ -6017,6 +6145,7 @@ class RasterScene {
   );
 
   static RasterScene fromMesh(MeshModel mesh, {String? uvSetOverride}) {
+    countUiStage('scene flatten');
     final triangles = <int>[];
     final triMaterial = <int>[];
     final triObject = <int>[];
@@ -6437,6 +6566,7 @@ class RasterRequest {
 /// Renders a frame. Pure, and free of `dart:ui`, so it runs equally well on a
 /// worker isolate; see [rasterizeSceneInIsolate].
 RasterResult rasterizeScene(RasterRequest request) {
+  countUiStage('raster');
   final scene = request.scene;
   final width = request.width;
   final height = request.height;
@@ -7831,6 +7961,7 @@ extension AssetSortModeLabel on AssetSortMode {
 /// path is why the string was built even for the three modes that do not
 /// otherwise look at it.
 List<AssetItem> sortAssets(List<AssetItem> assets, AssetSortMode mode) {
+  countUiStage('sort');
   final keyed = List<_SortKey>.generate(assets.length, (index) {
     final asset = assets[index];
     return _SortKey(
@@ -9976,6 +10107,641 @@ class CollapsedAssets {
   static const empty = CollapsedAssets(rows: [], membersById: {});
 }
 
+/// One row of the collapsed list: where it sits, and what stands for it.
+class _GroupRow {
+  const _GroupRow({
+    required this.slot,
+    required this.representative,
+    required this.members,
+  });
+
+  /// The display position of the group: the slot of its first member, which
+  /// is where [collapseAssetVersions] puts it.
+  final int slot;
+  final AssetItem representative;
+
+  /// Null for a group of one, which is how [CollapsedAssets.membersById]
+  /// records it.
+  final List<AssetItem>? members;
+}
+
+/// How many staged edits make one pass over the row list cheaper than
+/// splicing each of them into it.
+///
+/// A splice is a binary search and a move of the tail of two lists, so it
+/// costs with the size of the list and with the number of edits. A pass
+/// costs with the size of the list alone. On the real catalog's 360,814
+/// rows, measured 2026-11-30 by `test/incremental_filter_cost_test.dart`,
+/// per burst of changed assets:
+///
+///     assets changed   splicing   one pass
+///                  1     6.1 ms    24.8 ms
+///                  2    10.3 ms    24.0 ms
+///                  4    19.3 ms    22.6 ms
+///                  6    28.5 ms    23.6 ms
+///                100   449.8 ms    23.9 ms
+///
+/// They meet around five changed assets, which stage six or seven edits:
+/// most changes touch one row, some a group's row as well. An ignore toggle
+/// is one asset and takes the splice; a coalesced sweep of texture verdicts
+/// arrives in tens and takes the pass.
+const defaultRowSpliceLimit = 6;
+
+/// A derived list that can be patched for a changed asset.
+///
+/// Four things change an asset without changing the catalog -- an FBX
+/// classification, a texture verdict, an ignore toggle, a model import --
+/// and each one used to throw both derived lists away. Rebuilding them is a
+/// filter pass and a collapse over the whole catalog, twice: 899 ms for the
+/// unqueried list and 515 ms for a queried one on this library, measured
+/// 2026-11-30, all of it on the UI thread for one texture verdict.
+/// [ListRefreshCoalescer] caps how often that happens; this is what makes
+/// it cheap. All four callers already know which assets changed.
+///
+/// What a patch costs instead: one [AssetFilterPass.matches] call per changed
+/// asset, a comparison per file in its group (two to seven), and one edit to
+/// the row list -- 4.0 ms per changed asset, 378x cheaper than the pair of
+/// derivations it replaces. See [defaultRowSpliceLimit] for how a burst of
+/// them is applied.
+///
+/// The derivation itself is unchanged -- [collapseAssetVersions] still does
+/// the collapse, so there is one implementation of grouping, not two. What
+/// this adds is the state needed to undo and redo one row of it:
+/// [_member], a byte per asset saying whether it passed, and [_rowSlots],
+/// the display position of each row, which is sorted and so searchable.
+class AssetListView {
+  AssetListView._({
+    required this._ordered,
+    required this._member,
+    required this._rows,
+    required this._rowSlots,
+    required this._membersById,
+    required this.collapse,
+    required this.groupFor,
+    required this.spliceLimit,
+    required CollapsedAssets derived,
+  }) : _collapsed = derived;
+
+  /// Derives the list, and the state a patch needs.
+  static AssetListView derive({
+    required List<AssetItem> ordered,
+    required AssetFilterPass pass,
+    required bool collapse,
+    required List<AssetItem> Function(String twinKey) groupFor,
+    int spliceLimit = defaultRowSpliceLimit,
+  }) {
+    countUiStage('filter');
+    final member = Uint8List(ordered.length);
+    final matches = <AssetItem>[];
+    for (var index = 0; index < ordered.length; index += 1) {
+      final asset = ordered[index];
+      asset.sortSlot = index;
+      if (pass.matches(asset)) {
+        member[index] = 1;
+        matches.add(asset);
+      }
+    }
+
+    // One row per model, where the user has asked for that. Done after
+    // filtering rather than before it, so a filter still sees every file:
+    // "characters with no texture" means the files, and only the rows the
+    // answer is shown as are collapsed.
+    final derived = collapse
+        ? collapseAssetVersions(matches)
+        : CollapsedAssets(
+            rows: List<AssetItem>.unmodifiable(matches),
+            membersById: const {},
+          );
+
+    final rows = List<AssetItem>.of(derived.rows);
+    final rowSlots = List<int>.filled(rows.length, 0, growable: true);
+    for (var index = 0; index < rows.length; index += 1) {
+      final row = rows[index];
+      var slot = row.sortSlot;
+      for (final other in derived.membersById[row.id] ?? const <AssetItem>[]) {
+        if (other.sortSlot < slot) slot = other.sortSlot;
+      }
+      rowSlots[index] = slot;
+    }
+
+    return AssetListView._(
+      ordered: ordered,
+      member: member,
+      rows: rows,
+      rowSlots: rowSlots,
+      membersById: Map<String, List<AssetItem>>.of(derived.membersById),
+      collapse: collapse,
+      groupFor: groupFor,
+      spliceLimit: spliceLimit,
+      derived: derived,
+    );
+  }
+
+  final List<AssetItem> _ordered;
+
+  /// A byte per asset: whether it passed the filter. 480 KB on this library,
+  /// against the tens of megabytes a set of ids would cost.
+  final Uint8List _member;
+  List<AssetItem> _rows;
+
+  /// The display position of each row, ascending, so a row can be found by
+  /// it. Strictly ascending: each asset belongs to exactly one group, so no
+  /// two rows share a first member.
+  List<int> _rowSlots;
+  final Map<String, List<AssetItem>> _membersById;
+
+  /// Whether rows stand for groups of files rather than single files.
+  final bool collapse;
+
+  /// Every file in a group, by [twinKeyFor] key. Called only when a patch
+  /// needs it, because it builds an index over the whole catalog.
+  final List<AssetItem> Function(String twinKey) groupFor;
+
+  /// See [defaultRowSpliceLimit]. A parameter so that a test can hold one
+  /// path or the other open.
+  final int spliceLimit;
+
+  CollapsedAssets? _collapsed;
+  bool _stale = false;
+
+  /// The rows to show. Rebuilt after a patch, which is a copy of the row
+  /// list -- a millisecond or two against the 683 ms a re-derivation costs.
+  CollapsedAssets get collapsed =>
+      _collapsed ??= CollapsedAssets(
+        rows: List<AssetItem>.unmodifiable(_rows),
+        membersById: Map<String, List<AssetItem>>.unmodifiable(_membersById),
+      );
+
+  /// Whether [changed] can be patched in: every one of them, and every other
+  /// file in its group, has to still sit where this view thinks it does.
+  ///
+  /// The check is one identity comparison per asset. It fails when something
+  /// has re-sorted the catalog since, which leaves the slots stamped on these
+  /// assets describing a list this view is not holding.
+  bool canApply(Iterable<AssetItem> changed) {
+    if (_stale) return false;
+    for (final asset in changed) {
+      if (!_placed(asset)) return false;
+      if (!collapse) continue;
+      final key = asset.twinKey;
+      if (key.isEmpty) continue;
+      for (final member in groupFor(key)) {
+        if (!_placed(member)) return false;
+      }
+    }
+    return true;
+  }
+
+  bool _placed(AssetItem asset) {
+    final slot = asset.sortSlot;
+    return slot >= 0 &&
+        slot < _ordered.length &&
+        identical(_ordered[slot], asset);
+  }
+
+  /// Patches the list for assets whose own fields changed.
+  ///
+  /// The whole burst in one pass, because the expensive part of changing a
+  /// row is not finding it: inserting into 360,814 rows costs 3.0 ms,
+  /// measured 2026-11-30, nearly all of it moving the tail of the list. Per
+  /// changed asset a coalesced sweep of fifty verdicts would pay that fifty
+  /// times; collected first, it is paid once however many arrive together.
+  ///
+  /// Returns false if it could not finish, in which case this view is not to
+  /// be trusted again and the caller re-derives. Call [canApply] first.
+  bool applyChanges(Iterable<AssetItem> changed, AssetFilterPass pass) {
+    // Display slots whose row goes, and the rows that arrive, by the slot
+    // each one takes.
+    final removals = <int>{};
+    final additions = <int, _GroupRow>{};
+    for (final asset in changed) {
+      _stage(asset, pass, removals, additions);
+    }
+    if (removals.isEmpty && additions.isEmpty) return true;
+    if (removals.length + additions.length > spliceLimit) {
+      _rebuildRows(removals, additions);
+    } else {
+      _spliceRows(removals, additions);
+    }
+    if (_stale) return false;
+    _collapsed = null;
+    return true;
+  }
+
+  void _stage(
+    AssetItem asset,
+    AssetFilterPass pass,
+    Set<int> removals,
+    Map<int, _GroupRow> additions,
+  ) {
+    final slot = asset.sortSlot;
+    final was = _member[slot] != 0;
+    final now = pass.matches(asset);
+    // Most changes are invisible to the filters in force: a texture verdict
+    // with the texture filter off, a classification with the type filter on
+    // 'all'. Nothing to do, and nothing to redraw differently.
+    if (was == now) return;
+    _member[slot] = now ? 1 : 0;
+
+    final key = collapse ? asset.twinKey : '';
+    if (key.isEmpty) {
+      // Its own row either way, so exactly one row moves in or out.
+      if (now) {
+        additions[slot] = _GroupRow(
+          slot: slot,
+          representative: asset,
+          members: null,
+        );
+      } else {
+        _stageRemoval(slot, removals, additions);
+      }
+      return;
+    }
+
+    // Its group's row may move, change which file it shows, appear, or go.
+    final group = groupFor(key);
+    final before = _groupRow(group, flipped: asset, flippedMatches: was);
+    final after = _groupRow(group, flipped: asset, flippedMatches: now);
+    if (before != null) _stageRemoval(before.slot, removals, additions);
+    if (after != null) additions[after.slot] = after;
+  }
+
+  /// A row staged to arrive and then taken away again was never in the list,
+  /// so it is dropped rather than recorded as a removal: two assets of one
+  /// group changing in the same burst can do exactly that.
+  void _stageRemoval(
+    int slot,
+    Set<int> removals,
+    Map<int, _GroupRow> additions,
+  ) {
+    if (additions.remove(slot) != null) return;
+    removals.add(slot);
+  }
+
+  /// Splices a few edits into the row list, each one a search and a move.
+  ///
+  /// Removals first, then arrivals, which is the order [_rebuildRows]
+  /// resolves them in: a slot can be both, when a group keeps its place and
+  /// changes which file it shows.
+  void _spliceRows(Set<int> removals, Map<int, _GroupRow> additions) {
+    for (final slot in removals) {
+      final at = _rowIndexOfSlot(slot);
+      if (at < 0) {
+        assert(false, 'no row at display slot $slot');
+        _stale = true;
+        return;
+      }
+      _membersById.remove(_rows[at].id);
+      _rows.removeAt(at);
+      _rowSlots.removeAt(at);
+    }
+    for (final slot in additions.keys.toList()..sort()) {
+      final row = additions[slot]!;
+      var low = 0;
+      var high = _rowSlots.length;
+      while (low < high) {
+        final middle = (low + high) >> 1;
+        if (_rowSlots[middle] < slot) {
+          low = middle + 1;
+        } else {
+          high = middle;
+        }
+      }
+      if (low < _rowSlots.length && _rowSlots[low] == slot) {
+        assert(false, 'two rows at display slot $slot');
+        _stale = true;
+        return;
+      }
+      _rows.insert(low, row.representative);
+      _rowSlots.insert(low, slot);
+      final members = row.members;
+      if (members != null) {
+        _membersById[row.representative.id] = members;
+      } else {
+        _membersById.remove(row.representative.id);
+      }
+    }
+  }
+
+  /// Where the row for a display slot sits, or -1.
+  int _rowIndexOfSlot(int slot) {
+    var low = 0;
+    var high = _rowSlots.length - 1;
+    while (low <= high) {
+      final middle = (low + high) >> 1;
+      final found = _rowSlots[middle];
+      if (found == slot) return middle;
+      if (found < slot) {
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return -1;
+  }
+
+  /// One ordered merge of the staged edits into the row list.
+  ///
+  /// The rows are in slot order and so are the edits, so this is a walk of
+  /// three sorted sequences: integer comparisons and two array writes per
+  /// row, with the output length known before it starts. Hashing a set of
+  /// slots once per row instead cost 56.5 ms a burst on the real catalog,
+  /// measured 2026-11-30, which was worse than re-deriving a small list.
+  void _rebuildRows(Set<int> removals, Map<int, _GroupRow> additions) {
+    final arriving = additions.keys.toList()..sort();
+    final departing = removals.toList()..sort();
+    final length = _rows.length - departing.length + arriving.length;
+    if (length <= 0) {
+      if (departing.length != _rows.length || arriving.isNotEmpty) {
+        assert(false, 'emptied the list with edits left over');
+        _stale = true;
+        return;
+      }
+      _membersById.clear();
+      _rows = <AssetItem>[];
+      _rowSlots = <int>[];
+      return;
+    }
+
+    // Fixed length, so the merge never reallocates as it fills.
+    final filler = arriving.isNotEmpty
+        ? additions[arriving.first]!.representative
+        : _rows.first;
+    // Growable, because the next burst may be small enough to splice.
+    final rows = List<AssetItem>.filled(length, filler, growable: true);
+    final rowSlots = List<int>.filled(length, 0, growable: true);
+    var out = 0;
+    var next = 0;
+    var gone = 0;
+
+    void take(int slot) {
+      final row = additions[slot]!;
+      rows[out] = row.representative;
+      rowSlots[out] = slot;
+      out += 1;
+      final members = row.members;
+      if (members != null) {
+        _membersById[row.representative.id] = members;
+      } else {
+        _membersById.remove(row.representative.id);
+      }
+    }
+
+    for (var index = 0; index < _rows.length; index += 1) {
+      final slot = _rowSlots[index];
+      while (next < arriving.length && arriving[next] < slot) {
+        take(arriving[next]);
+        next += 1;
+      }
+      if (gone < departing.length && departing[gone] < slot) {
+        // Both are ascending, so a removal passed over is a removal for a
+        // row that is not in the list: this view no longer describes it.
+        assert(false, 'no row at display slot ${departing[gone]}');
+        _stale = true;
+        return;
+      }
+      final leaving = gone < departing.length && departing[gone] == slot;
+      final replacing = next < arriving.length && arriving[next] == slot;
+      if (replacing && !leaving) {
+        assert(false, 'two rows at display slot $slot');
+        _stale = true;
+        return;
+      }
+      if (leaving) {
+        // The old representative's key goes before the new one is written,
+        // in case they are the same file.
+        _membersById.remove(_rows[index].id);
+        gone += 1;
+        if (replacing) {
+          take(slot);
+          next += 1;
+        }
+        continue;
+      }
+      rows[out] = _rows[index];
+      rowSlots[out] = slot;
+      out += 1;
+    }
+    while (next < arriving.length) {
+      take(arriving[next]);
+      next += 1;
+    }
+
+    if (gone != departing.length || out != length) {
+      assert(false, 'merged $out of $length rows, $gone of '
+          '${departing.length} removals');
+      _stale = true;
+      return;
+    }
+    _rows = rows;
+    _rowSlots = rowSlots;
+  }
+
+  /// The row a group would have, given one member's membership overridden.
+  ///
+  /// Mirrors [collapseAssetVersions] deliberately: the position is the first
+  /// member in display order, the file shown is the first of the best rank,
+  /// and a group of one records no members.
+  _GroupRow? _groupRow(
+    List<AssetItem> group, {
+    required AssetItem flipped,
+    required bool flippedMatches,
+  }) {
+    final matching = <AssetItem>[];
+    for (final member in group) {
+      final passes = identical(member, flipped)
+          ? flippedMatches
+          : _member[member.sortSlot] != 0;
+      if (passes) matching.add(member);
+    }
+    if (matching.isEmpty) return null;
+    // The index lists a group in catalog order, not display order.
+    matching.sort((a, b) => a.sortSlot.compareTo(b.sortSlot));
+    var best = matching.first;
+    for (final member in matching.skip(1)) {
+      if (_representativeRank(member) < _representativeRank(best)) {
+        best = member;
+      }
+    }
+    return _GroupRow(
+      slot: matching.first.sortSlot,
+      representative: best,
+      members: matching.length > 1
+          ? List<AssetItem>.unmodifiable(matching)
+          : null,
+    );
+  }
+
+}
+
+/// The membership test for one set of filters, as a value.
+///
+/// This was a closure inside the filter pass. It is a class because the
+/// incremental path ([AssetListView.applyChanges]) has to ask of one changed
+/// asset exactly what the whole-catalog pass asks of all of them, and two
+/// copies of a predicate this long would drift apart. The setup that sat
+/// above the closure -- the rig index, and the container an unnamed rig
+/// shipped in -- is in [AssetFilterPass.build], which is where its cost
+/// stays: once per pass, never per asset.
+class AssetFilterPass {
+  AssetFilterPass({
+    required this.parsed,
+    required this.typeFilter,
+    required this.rigFilter,
+    required this.modelTextureFilter,
+    required this.hideIgnored,
+    required this.hideZipAssets,
+    required this.folderFilter,
+    required this.characterRig,
+    required this.characterSignature,
+    required this.characterContainer,
+    required this.rigIndex,
+    required this.modelHasValidTextures,
+    required this.onNeedsModelKind,
+    required this.onNeedsTextureValidation,
+  });
+
+  /// Builds the test, including the two things in it that cost a scan.
+  factory AssetFilterPass.build({
+    required String query,
+    required String typeFilter,
+    required String rigFilter,
+    required String modelTextureFilter,
+    required bool hideIgnored,
+    required bool hideZipAssets,
+    required String? folderFilter,
+    required String? characterRig,
+    required String? characterSignature,
+    required String? characterPath,
+    required List<AssetItem> catalog,
+    required List<AssetItem> ordered,
+    required Map<String, List<String>> rigBonesBySignature,
+    required Map<String, bool> modelHasValidTextures,
+    required void Function(AssetItem) onNeedsModelKind,
+    required void Function(AssetItem) onNeedsTextureValidation,
+  }) {
+    // Bones beat family names wherever both rigs are known. The index is
+    // built once per catalog, not once per pass.
+    final rigIndex = rigFilter == 'compatible'
+        ? rigIndexFor(catalog, rigBonesBySignature)
+        : null;
+
+    // Only an unnamed rig needs this, and finding it is a scan of the
+    // catalog, so it is done once per filter pass and only when it can
+    // matter -- never per asset, and never for the three named families.
+    String? characterContainer;
+    if (rigFilter == 'compatible' &&
+        rigFamilyByName(characterRig) == RigFamily.other &&
+        characterPath != null) {
+      final key = normalizePathKey(characterPath);
+      for (final asset in ordered) {
+        if (normalizePathKey(asset.path) == key) {
+          characterContainer = assetContainerKey(asset);
+          break;
+        }
+      }
+    }
+
+    return AssetFilterPass(
+      parsed: parseAssetQuery(query),
+      typeFilter: typeFilter,
+      rigFilter: rigFilter,
+      modelTextureFilter: modelTextureFilter,
+      hideIgnored: hideIgnored,
+      hideZipAssets: hideZipAssets,
+      folderFilter: folderFilter,
+      characterRig: characterRig,
+      characterSignature: characterSignature,
+      characterContainer: characterContainer,
+      rigIndex: rigIndex,
+      modelHasValidTextures: modelHasValidTextures,
+      onNeedsModelKind: onNeedsModelKind,
+      onNeedsTextureValidation: onNeedsTextureValidation,
+    );
+  }
+
+  final AssetQuery parsed;
+  final String typeFilter;
+  final String rigFilter;
+  final String modelTextureFilter;
+  final bool hideIgnored;
+  final bool hideZipAssets;
+  final String? folderFilter;
+  final String? characterRig;
+  final String? characterSignature;
+  final String? characterContainer;
+  final RigIndex? rigIndex;
+
+  /// Live, not a copy: a verdict that lands after this pass was built is
+  /// meant to be seen by the next asset the pass is asked about.
+  final Map<String, bool> modelHasValidTextures;
+
+  /// The two answers the predicate needs and does not have. Asking is a
+  /// subprocess and a parse, so it is queued, not waited for.
+  final void Function(AssetItem) onNeedsModelKind;
+  final void Function(AssetItem) onNeedsTextureValidation;
+
+  bool matches(AssetItem asset) {
+    // A query that cannot be read matches nothing, rather than matching
+    // everything: the box says what is wrong with it, and a list that
+    // quietly ignored the scoping would be worse than an empty one.
+    if (!parsed.isValid) return false;
+    if (hideIgnored && asset.ignored) return false;
+    if (folderFilter != null &&
+        !isUnderFolder(asset.relativePath, folderFilter!)) {
+      return false;
+    }
+    if (hideZipAssets && isZipVirtualPath(asset.path)) return false;
+    if (typeFilter == 'character') {
+      // Needs the same probe as the animation filter, for the same reason:
+      // only a parse can say whether a mesh has bones.
+      if (asset.type == 'model' && asset.ext == 'fbx') {
+        if (asset.rigFamily == null) {
+          onNeedsModelKind(asset);
+          return false;
+        }
+      }
+      if (!assetIsCharacterModel(asset)) return false;
+    } else if (typeFilter == 'animation') {
+      // A parse is still the authority, and is still asked for. But the
+      // list no longer waits on it: effectiveType falls back to the folder
+      // name, so a rescan that empties modelKind no longer empties this
+      // filter. Before this, it showed nothing and queued 34,801 probes.
+      if (asset.type == 'model' &&
+          asset.ext == 'fbx' &&
+          asset.modelKind == null) {
+        onNeedsModelKind(asset);
+      }
+      if (asset.effectiveType != 'animation') return false;
+    } else if (typeFilter != 'all' && asset.effectiveType != typeFilter) {
+      return false;
+    }
+    if (!assetPassesRigFilter(
+      asset: asset,
+      rigFilter: rigFilter,
+      characterRig: characterRig,
+      characterContainer: characterContainer,
+      characterSignature: characterSignature,
+      rigIndex: rigIndex,
+    )) {
+      return false;
+    }
+    if (asset.type == 'model' && modelTextureFilter != 'all') {
+      final hasValid = modelHasValidTextures[asset.id];
+      if (hasValid == null) {
+        onNeedsTextureValidation(asset);
+        return false;
+      } else if (modelTextureFilter == 'valid' && !hasValid) {
+        return false;
+      } else if (modelTextureFilter == 'missing' && hasValid) {
+        return false;
+      }
+    }
+    if (parsed.isEmpty) return true;
+    return assetMatchesQuery(parsed, asset.queryValue);
+  }
+}
+
 /// How good a representative this file is for its group: lower is better.
 ///
 /// A drawable format first, because the row that has a picture is the one
@@ -10000,6 +10766,7 @@ int _representativeRank(AssetItem asset) =>
 /// [ordered] is expected to be in display order and the result keeps it:
 /// each group takes the position where it first appeared.
 CollapsedAssets collapseAssetVersions(List<AssetItem> ordered) {
+  countUiStage('collapse');
   if (ordered.isEmpty) return CollapsedAssets.empty;
 
   // Insertion-ordered, which is what keeps the result in display order.
@@ -10103,6 +10870,13 @@ class TwinIndex {
   /// are not the same model.
   static const _minimumPossibleStem = 8;
 
+  /// Every file in one group, keyed the way [twinKeyFor] keys it.
+  ///
+  /// For [AssetListView], which cannot work out which row stands for a group
+  /// without the group's whole membership.
+  List<AssetItem> groupFor(String twinKey) =>
+      _byKey[twinKey] ?? const <AssetItem>[];
+
   TwinGroup twinsOf(AssetItem asset) {
     if (!twinEligible(asset)) {
       return const TwinGroup(same: [], possible: []);
@@ -10152,6 +10926,7 @@ TwinIndex twinIndexFor(List<AssetItem> allAssets) {
   final identity = identityHashCode(allAssets) ^ allAssets.length;
   final known = _twinIndex;
   if (known != null && _twinIndexIdentity == identity) return known;
+  countUiStage('twin index build');
   final index = TwinIndex.of(allAssets);
   _twinIndex = index;
   _twinIndexIdentity = identity;
@@ -10283,6 +11058,7 @@ RigIndex rigIndexFor(
       identityHashCode(allAssets) ^ allAssets.length ^ bonesBySignature.length;
   final known = _rigIndex;
   if (known != null && _rigIndexIdentity == identity) return known;
+  countUiStage('rig index build');
   final index = RigIndex(bonesBySignature: bonesBySignature);
   for (final asset in allAssets) {
     index.add(asset);
@@ -10689,6 +11465,155 @@ const inArchiveModelExts = {'fbx', 'obj', 'stl', 'glb'};
 /// "Is this model textured?" is a question a swatch answers instantly, and a
 /// list of paths does not: a model can resolve its atlas correctly and still
 /// look grey, because that is the part of the atlas it uses.
+/// How long after the last keystroke a typing-driven filter waits.
+///
+/// Measured on the 480,826-asset catalog by
+/// `test/select_and_switch_cost_test.dart` on 2026-11-29: a filter pass
+/// carrying a query costs 485 ms and the collapse after it 198 ms with its
+/// keys warm, 681 ms cold -- all of it on the UI thread. At the old 120 ms
+/// an ordinary gap between two keystrokes was enough to start a pass, so a
+/// typed word queued several, and each one blocked the keystrokes behind
+/// it. This window is longer than the gaps inside typing and shorter than
+/// the pass it holds back.
+const typingPauseMs = 400;
+
+/// Runs work once typing stops.
+///
+/// Unlike [ListRefreshCoalescer], which fires a fixed window after the
+/// *first* request in a burst, this restarts its timer on every keystroke:
+/// what decides is the gap after the last one.
+class TypingDebouncer {
+  TypingDebouncer({this.window = const Duration(milliseconds: typingPauseMs)});
+
+  final Duration window;
+  Timer? _pending;
+
+  /// Replaces any pending action with this one, [window] from now.
+  void run(void Function() action) {
+    _pending?.cancel();
+    _pending = Timer(window, () {
+      _pending = null;
+      action();
+    });
+  }
+
+  /// For the keystroke that cannot wait -- emptying the box, where the
+  /// result is already known and waiting only looks broken.
+  void runNow(void Function() action) {
+    cancel();
+    action();
+  }
+
+  bool get hasPending => _pending != null;
+
+  void cancel() {
+    _pending?.cancel();
+    _pending = null;
+  }
+}
+
+/// How long a sweep of background verdicts may hold back a list refresh.
+///
+/// Longer than a refresh costs (two filter passes and two collapses over the
+/// whole catalog, about 1.3 s on this library) so a sweep of tens of
+/// thousands of files cannot spend more of the thread on redrawing the list
+/// than on the work itself.
+const listRefreshWindowMs = 1500;
+
+/// Collects list invalidations that arrive in a burst into one.
+///
+/// The texture filter validates models lazily: the filter pass queues every
+/// model it has no verdict for, and each verdict changes what the list shows.
+/// Applying them one at a time meant a whole-catalog refresh per file --
+/// 48,000 of them, each about 1.3 s, on the UI thread. The window burned a
+/// core for 46 minutes doing that, and a model load waiting behind it took
+/// 13 minutes 57 seconds.
+///
+/// The verdicts themselves are never delayed or dropped; only the redraw is.
+class ListRefreshCoalescer {
+  ListRefreshCoalescer({
+    required this.onRefresh,
+    this.window = const Duration(milliseconds: listRefreshWindowMs),
+  });
+
+  final VoidCallback onRefresh;
+  final Duration window;
+  Timer? _pending;
+
+  /// Refreshes once, [window] from the first request in a burst.
+  void request() {
+    if (_pending != null) return;
+    _pending = Timer(window, () {
+      _pending = null;
+      onRefresh();
+    });
+  }
+
+  bool get hasPending => _pending != null;
+
+  void cancel() {
+    _pending?.cancel();
+    _pending = null;
+  }
+}
+
+/// What the embedding store already holds, for the tagging strip.
+class TaggedCounts {
+  const TaggedCounts({required this.models, required this.textures});
+
+  /// Vectors made from a render of a model, and from a texture image.
+  final int models;
+  final int textures;
+
+  bool get any => models + textures > 0;
+}
+
+/// Counts the vectors beside the catalog, by what they were made from.
+///
+/// One read of one index table, not a tagging run: starting the embedder to
+/// answer this would load 325 MB of model to print a number.
+///
+/// The strip used to say "visual tagging has not been started" whenever no
+/// run had happened *in this process*, which is every ordinary launch. It
+/// said that over a store holding 138,747 vectors, and was believed. Atlas
+/// still never writes here -- `tagging.py` owns the store, DECISIONS.md
+/// EMB-001 -- and deliberately does not recompute what counts as outstanding:
+/// that lives in one place, in Python, and this reports only what is there.
+Future<TaggedCounts?> readTaggedCounts(String? catalogDirectory) async {
+  if (catalogDirectory == null) return null;
+  final path =
+      '$catalogDirectory${Platform.pathSeparator}embeddings_index.sqlite';
+  if (!File(path).existsSync()) return null;
+  Database? database;
+  try {
+    database = await databaseFactory.openDatabase(
+      path,
+      options: OpenDatabaseOptions(readOnly: true, singleInstance: false),
+    );
+    final rows = await database.rawQuery(
+      'select source, count(*) as tally from embedding_index group by source',
+    );
+    var models = 0;
+    var textures = 0;
+    for (final row in rows) {
+      final count = (row['tally'] as int?) ?? 0;
+      if (row['source'] == 'image') {
+        textures += count;
+      } else {
+        models += count;
+      }
+    }
+    return TaggedCounts(models: models, textures: textures);
+  } catch (error) {
+    // A missing table, a store from a newer writer, no ffi factory in a test:
+    // none of them are worth a dialog. The strip falls back to its own state.
+    fbxLog('Could not read the embedding index: $error');
+    return null;
+  } finally {
+    await database?.close();
+  }
+}
+
 /// The tagging strip: one line, and only when there is something to say.
 ///
 /// Visual tagging runs for hours and is meant to be forgotten about, so this
@@ -10704,6 +11629,7 @@ class VisualTaggingStrip extends StatelessWidget {
     required this.onStart,
     this.mode = TaggingMode.balanced,
     this.onModeChanged,
+    this.tagged,
     super.key,
   });
 
@@ -10716,10 +11642,28 @@ class VisualTaggingStrip extends StatelessWidget {
   /// Why tagging cannot run -- no Python, no script -- or null.
   final String? unavailable;
 
+  /// What the store holds from earlier runs, or null if it could not be read.
+  final TaggedCounts? tagged;
+
   final VoidCallback onPause;
   final VoidCallback onResume;
   final VoidCallback onStop;
   final VoidCallback onStart;
+
+  /// What the strip says when no run is going.
+  ///
+  /// "Not started" is only true of this process, and saying it over a full
+  /// store reads as "none of your library is tagged", which was wrong by
+  /// 138,747 vectors.
+  String get idleMessage {
+    final counts = tagged;
+    if (counts == null || !counts.any) {
+      return 'Visual tagging has not been started. It renders each model '
+          'and learns what it looks like, in the background.';
+    }
+    return '${counts.models} models and ${counts.textures} textures are '
+        'tagged. Start again to pick up anything added since.';
+  }
 
   /// The four modes, as a menu rather than a row of buttons.
   ///
@@ -10790,11 +11734,13 @@ class VisualTaggingStrip extends StatelessWidget {
           children: [
             const Icon(Icons.auto_awesome, size: 14, color: Color(0xff6b7a8d)),
             const SizedBox(width: 8),
-            const Expanded(
+            Expanded(
               child: Text(
-                'Visual tagging has not been started. It renders each model '
-                'and learns what it looks like, in the background.',
-                style: TextStyle(fontSize: 11, color: Color(0xff55606e)),
+                idleMessage,
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: Color(0xff55606e),
+                ),
                 overflow: TextOverflow.ellipsis,
               ),
             ),
@@ -12638,6 +13584,7 @@ _TextureIndex _textureIndexOf(List<AssetItem> allAssets) {
   final identity = identityHashCode(allAssets) ^ allAssets.length;
   final cached = _textureIndexCache;
   if (cached != null && _textureIndexIdentity == identity) return cached;
+  countUiStage('texture index build');
 
   final byContainer = <String, _ContainerTextures>{};
   final byBaseName = <String, List<AssetItem>>{};
@@ -15798,7 +16745,11 @@ Future<MeshModel> importFbxWithUfbx(
     throw FormatException('FBX importer helper was not found at $helper.');
   }
   fbxLog('Launching importer for: $path');
-  final result = await runMeshImporter(helper, path, inputBytes: inputBytes);
+  final result = await runMeshImporterOffThread(
+    helper,
+    path,
+    inputBytes: inputBytes,
+  );
   if (result.exitCode != 0) {
     final error = result.stderr.trim();
     fbxLog('Importer failed (${result.exitCode}): $error');
@@ -15806,6 +16757,7 @@ Future<MeshModel> importFbxWithUfbx(
   }
   fbxLog('Importer completed for: $path');
 
+  countUiStage('importer json');
   final json = jsonDecode(result.stdout) as Map<String, dynamic>;
   fbxLog(
     'Importer JSON counts: vertices=${(json['vertices'] as List<dynamic>?)?.length ?? 0}, vertexColors=${(json['vertexColors'] as List<dynamic>?)?.length ?? 0}, faces=${(json['faces'] as List<dynamic>?)?.length ?? 0}, materials=${(json['materials'] as List<dynamic>?)?.length ?? 0}, textureFiles=${(json['textureFiles'] as List<dynamic>?)?.length ?? 0}, sceneTextures=${(json['sceneTextures'] as List<dynamic>?)?.length ?? 0}',
@@ -15818,6 +16770,26 @@ Future<MeshModel> importFbxWithUfbx(
     fallbackCheckerSquareSize: fallbackCheckerSquareSize,
   );
 }
+
+/// [runMeshImporter] on a worker isolate, for the full import.
+///
+/// The drain above is asynchronous, so the UI isolate's event loop has to turn
+/// once for every pipe buffer the child fills -- and a Windows pipe holds
+/// about 64 KB of the megabytes a model prints. A window that is busy for
+/// seconds at a time therefore turns a 0.3 s import into minutes: measured at
+/// 12 minutes and still unfinished for one 705 KB model, with the child
+/// blocked after 0.25 s of CPU and the window's own thread pegged. On a
+/// worker, nothing the window is doing can stall the pipe.
+///
+/// Probes stay on the caller's isolate: they print tens of bytes, which one
+/// pipe buffer holds, and they already run inside a classify isolate.
+Future<MeshImporterResult> runMeshImporterOffThread(
+  String helper,
+  String sourcePath, {
+  Uint8List? inputBytes,
+}) => Isolate.run(
+  () => runMeshImporter(helper, sourcePath, inputBytes: inputBytes),
+);
 
 class MeshImporterResult {
   const MeshImporterResult({
@@ -15854,8 +16826,14 @@ Future<MeshImporterResult> runMeshImporter(
   // this side waits forever for a stdout that will never arrive. The debug
   // path (ASSET_ATLAS_DEBUG_SPACES) writes a line per mesh, which on a
   // 215-node kit is enough to reach it.
-  final stdoutDone = process.stdout.expand((chunk) => chunk).toList();
-  final stderrDone = process.stderr.expand((chunk) => chunk).toList();
+  // Kept as whole reads rather than as individual bytes: `expand` turned one
+  // 64 KB read into 64 thousand stream events, and a 705 KB model prints
+  // 5.3 MB of JSON. The builder keeps each read intact and hands the decoder
+  // one typed list, which it has a fast path for.
+  final stdoutChunks = BytesBuilder(copy: false);
+  final stderrChunks = BytesBuilder(copy: false);
+  final stdoutDone = process.stdout.forEach(stdoutChunks.add);
+  final stderrDone = process.stderr.forEach(stderrChunks.add);
 
   // A path-based call writes nothing to stdin, so a child that has already
   // exited leaves a closed pipe here. That is not a failure of the import and
@@ -15870,13 +16848,13 @@ Future<MeshImporterResult> runMeshImporter(
     // The child is gone or no longer listening; the exit code decides.
   }
 
-  final stdoutBytes = await stdoutDone;
-  final stderrBytes = await stderrDone;
+  await stdoutDone;
+  await stderrDone;
   final exitCode = await process.exitCode;
   return MeshImporterResult(
     exitCode: exitCode,
-    stdout: utf8.decode(stdoutBytes, allowMalformed: true),
-    stderr: utf8.decode(stderrBytes, allowMalformed: true),
+    stdout: utf8.decode(stdoutChunks.takeBytes(), allowMalformed: true),
+    stderr: utf8.decode(stderrChunks.takeBytes(), allowMalformed: true),
   );
 }
 
@@ -17842,6 +18820,7 @@ Float32List poseSkinnedPositions({
   RetargetPlan? plan,
   Float32List? boneWorld,
 }) {
+  countUiStage('skinning');
   final vertices = character.vertices;
   final skin = character.skin;
   if (skin == null || frame < 0 || frame >= clip.frameCount) {
@@ -18915,6 +19894,15 @@ class AssetItem {
   /// Set once some model has been read and found to use this image. Persisted,
   /// because it is only learned by importing a model.
   bool referencedByModel;
+
+  /// Where this file sits in the list the view was derived from, stamped
+  /// by [AssetListView.derive].
+  ///
+  /// The incremental path needs a changed asset's position without searching
+  /// 480,826 rows for it, and a map from id to position costs tens of
+  /// megabytes to hold. This is one int, and it is only ever trusted after
+  /// the view has checked that the slot still holds this asset.
+  int sortSlot = -1;
 
   /// Which model this file is a copy of: [twinKeyFor], computed once.
   ///

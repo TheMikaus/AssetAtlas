@@ -24,6 +24,21 @@ import zipfile
 import atlas_mcp
 
 
+def temp_dir(prefix, register_cleanup):
+    """A temp directory that goes away when the test that made it does.
+
+    `register_cleanup` is `self.addCleanup` for a directory a single test
+    owns, or `cls.addClassCleanup` for one shared by a class; either runs
+    after the matching tearDown, so a store closed there is closed before
+    the files go. Removing them is not optional housekeeping: without it
+    this suite left 5,869 directories under %TEMP% (measured 2026-11-29),
+    one per class per run since November.
+    """
+    directory = tempfile.mkdtemp(prefix=prefix)
+    register_cleanup(shutil.rmtree, directory, ignore_errors=True)
+    return directory
+
+
 SCHEMA = """
 CREATE TABLE catalog_assets (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL,
@@ -115,7 +130,7 @@ def build_catalog(path):
 class CatalogTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.directory = tempfile.mkdtemp(prefix="atlas-mcp-test-")
+        cls.directory = temp_dir("atlas-mcp-test-", cls.addClassCleanup)
         cls.db = os.path.join(cls.directory, "catalog.db")
         build_catalog(cls.db)
         cls.previous = atlas_mcp.DB_PATH
@@ -874,7 +889,7 @@ class ArchiveNameTest(unittest.TestCase):
 class BuildsCatalogTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.directory = tempfile.mkdtemp(prefix="atlas-mcp-builds-")
+        cls.directory = temp_dir("atlas-mcp-builds-", cls.addClassCleanup)
         cls.db = os.path.join(cls.directory, "builds.db")
         build_builds_catalog(cls.db)
         cls.previous = atlas_mcp.DB_PATH
@@ -1009,7 +1024,7 @@ class ExportTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.directory = tempfile.mkdtemp(prefix="atlas-mcp-export-")
+        cls.directory = temp_dir("atlas-mcp-export-", cls.addClassCleanup)
         cls.archive = os.path.join(cls.directory, "POLYGON_Town_Unreal_5_4_v1_2_0.zip")
         with zipfile.ZipFile(cls.archive, "w") as zf:
             zf.writestr("PolygonTown/Content/SM_Bld_Door_01.uasset", b"door-bytes")
@@ -1063,7 +1078,7 @@ class ExportTest(unittest.TestCase):
         return result
 
     def test_entries_keep_their_archive_relative_path(self):
-        dest = tempfile.mkdtemp(prefix="atlas-export-dest-")
+        dest = temp_dir("atlas-export-dest-", self.addCleanup)
         body = self.export(dest=dest, ext="uasset")["content"][0]["text"]
         self.assertIn("Wrote 2 files", body)
         landed = os.path.join(dest, "PolygonTown", "Content", "SM_Bld_Door_01.uasset")
@@ -1072,7 +1087,7 @@ class ExportTest(unittest.TestCase):
             self.assertEqual(handle.read(), b"door-bytes")
 
     def test_existing_files_are_left_alone_unless_asked(self):
-        dest = tempfile.mkdtemp(prefix="atlas-export-dest-")
+        dest = temp_dir("atlas-export-dest-", self.addCleanup)
         self.export(dest=dest, ext="uasset")
         again = self.export(dest=dest, ext="uasset")["content"][0]["text"]
         self.assertIn("Wrote 0 files", again)
@@ -1082,7 +1097,7 @@ class ExportTest(unittest.TestCase):
         self.assertIn("Wrote 2 files", forced)
 
     def test_a_selection_is_required(self):
-        dest = tempfile.mkdtemp(prefix="atlas-export-dest-")
+        dest = temp_dir("atlas-export-dest-", self.addCleanup)
         result = self.export(dest=dest)
         self.assertTrue(result.get("isError"))
         self.assertIn("whole catalog", result["content"][0]["text"])
@@ -1092,7 +1107,7 @@ class ExportTest(unittest.TestCase):
         self.assertTrue(result.get("isError"))
 
     def test_one_asset_can_be_named_outright(self):
-        dest = tempfile.mkdtemp(prefix="atlas-export-dest-")
+        dest = temp_dir("atlas-export-dest-", self.addCleanup)
         body = self.export(
             dest=dest, paths=["SM_Bld_Wall_01.uasset"])["content"][0]["text"]
         self.assertIn("Wrote 1 files", body)
@@ -2304,6 +2319,54 @@ class GetAssetInspectTest(CatalogTest):
         self.assertIn("summary", body)
         self.assertIn("full", body)
         self.assertNotIn("has no attribute", body)
+
+
+class CatalogHandleTest(unittest.TestCase):
+    """The catalog file is deletable the moment the work is done.
+
+    `with` on a bare sqlite3 connection commits or rolls back and leaves
+    the handle open, and on Windows a file with a handle open on it cannot
+    be deleted. That is how this suite came to leave 5,869 directories
+    under %TEMP% (measured 2026-11-29): the four teardowns that did try to
+    remove theirs were refused, and nothing noticed because they asked
+    with ignore_errors.
+
+    Removal is what these assert, because that is the symptom. A closed
+    connection is only how it is achieved.
+    """
+
+    def setUp(self):
+        self.directory = temp_dir("atlas-handle-test-", self.addCleanup)
+        self.db = os.path.join(self.directory, "catalog.db")
+        build_catalog(self.db)
+        previous = atlas_mcp.DB_PATH
+        atlas_mcp.DB_PATH = self.db
+        self.addCleanup(setattr, atlas_mcp, "DB_PATH", previous)
+
+    def test_the_handle_is_closed_when_the_block_ends(self):
+        with atlas_mcp.open_catalog() as connection:
+            connection.execute(
+                "SELECT count(*) FROM catalog_assets").fetchone()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+
+    def test_the_catalog_can_be_deleted_after_a_tool_call(self):
+        atlas_mcp.handle_tools_call(
+            {"name": "search_assets", "arguments": {"query": "door"}})
+        # No ignore_errors: an open handle must fail this, loudly.
+        shutil.rmtree(self.directory)
+        self.assertFalse(os.path.exists(self.directory))
+
+    def test_the_catalog_can_be_deleted_after_a_read_of_its_own(self):
+        with atlas_mcp.open_catalog() as connection:
+            rows = connection.execute(
+                "SELECT name FROM catalog_assets LIMIT 3").fetchall()
+        self.assertTrue(rows, "the fixture catalog should have rows")
+        # Rows outlive the connection: they are read into memory, so
+        # closing the handle does not take the results with it.
+        self.assertTrue(all(row["name"] for row in rows))
+        shutil.rmtree(self.directory)
+        self.assertFalse(os.path.exists(self.directory))
 
 
 if __name__ == "__main__":

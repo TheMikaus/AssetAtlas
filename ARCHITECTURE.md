@@ -28,8 +28,17 @@ source in this workspace; the rest is still pending inspection.
     `model_id`, reserved) followed by `count × dims` float32, fixed stride.
   - `embeddings_index.sqlite` — `embedding_index(asset_id PRIMARY KEY, row,
     source, computed_ms)`.
+- Verified — `atlas_mcp.open_catalog()` is a context manager that closes
+  the handle when the block ends, and `close_embed_worker()` stops the child
+  bound to a store. Both exist because an open handle on Windows blocks
+  deletion of the file; see DECISIONS.md HYG-001. Anything that moves the
+  store under a running process has to call the second.
 - `source` distinguishes a vector derived from a **render** of the model's
   geometry from one derived from a **texture** the model references.
+- Verified — the values written are `render` (48,148 rows) and `image`
+  (90,599 rows) as of 2026-11-25. Atlas reads that split for the tagging
+  strip (`readTaggedCounts`) and writes nothing here; see DECISIONS.md
+  TAG-002.
 - Deliberately **not** in `catalog_assets`; see DECISIONS.md EMB-001. The
   catalog schema stays at v7 and Atlas keeps sole ownership of it.
 - Crash safety is an ordering property, enforced inside the module because it
@@ -83,6 +92,51 @@ Kept separate from the above on purpose. Nothing below exists in source.
   thread by whichever interaction asks first. Nothing that runs per asset may
   construct a `RegExp` or search a path with one — see DECISIONS.md PERF-001,
   and `test/select_and_switch_cost_test.dart` for what each stage costs.
+- Verified — how a model reaches the viewer (`lib/main.dart`): `loadMeshModel`
+  → `importFbxWithUfbx` → `runMeshImporterOffThread`, which runs
+  `asset_atlas_mesh_importer.exe` and drains its stdout **on a worker
+  isolate**, then `jsonDecode` and `meshModelFromImporterJson` on the UI
+  isolate (the mesh holds `ui.Image` textures, which cannot cross an isolate
+  boundary). The drain is off the UI isolate because a Windows pipe holds
+  about 64 KB and a 705 KB model prints 5.3 MB: draining it on the UI isolate
+  needed more than 60 turns of the event loop, which is minutes when the
+  window is busy. See DECISIONS.md PERF-002. Probes (`--probe`, tens of
+  bytes) still drain on the caller's isolate.
+- Verified — the UI isolate also rasterises **animated** frames inline
+  (`RasterModelView._render` takes the `rasterizeScene` branch whenever a
+  `sceneOverride` is given) and skins the character once per clip frame in
+  `build`. Every other frame goes to `RenderWorker.shared`. Thumbnails
+  (`ModelThumbnailCache`, two at a time, queue capped at 48) flatten and
+  rasterise on the UI isolate as well.
+- Verified — the texture filter validates models lazily: the filter pass
+  queues every model with no verdict, the queue imports three at a time, and
+  the verdicts are folded into the list once per 1,500 ms burst
+  (`ListRefreshCoalescer`) rather than once per file. See DECISIONS.md
+  PERF-004.
+- Verified — `UiStallWatchdog` (started beside the bridge, stopped in
+  `dispose`) logs any gap over 750 ms between its own 250 ms ticks, with a
+  tally of the stages that ran. It is the only thing in the app that can say
+  what froze the window; see DECISIONS.md OBS-001.
+- Verified — what a keystroke in the search box costs, measured on
+  the 480,826-asset catalog (2026-11-29): one filter pass of 485 ms plus a
+  collapse of 198 ms warm, 681 ms cold. The sort is not re-run (keyed on
+  catalog revision and sort mode) and the unqueried pass behind the
+  denominator stays cached. Both typing-driven filters therefore wait
+  `typingPauseMs` (400 ms) after the last keystroke via `TypingDebouncer`,
+  each with its own timer; emptying either box applies at once. See
+  DECISIONS.md PERF-005, and do not confuse it with `ListRefreshCoalescer`
+  (PERF-004), which coalesces background verdicts instead.
+- Verified — a change to an asset that does not change the
+  catalog no longer re-derives the lists. `AssetListView` holds a byte per
+  asset for membership and each row's display position, and patches the one
+  row a change affects: 4.0 ms per changed asset against 1,415 ms for the
+  pair of derivations it replaces, measured on the 480,826-asset catalog
+  (2026-11-30). The predicate lives in `AssetFilterPass` so the pass and the
+  patch run the same function, and `collapseAssetVersions` still does the
+  collapse. A burst is spliced in when small and merged in one pass when
+  large, at `defaultRowSpliceLimit`. `type` sort mode is excluded, because
+  there the order itself is derived from what changes. See DECISIONS.md
+  PERF-006.
 
 ## Interfaces and dependencies
 - Verified: `embedding_store.py` uses the standard library only (`array`,

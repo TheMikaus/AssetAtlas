@@ -136,7 +136,11 @@ def open_or_create_store(vectors_path=None, index_path=None):
 
 
 def open_catalog_readonly():
-    """The catalog, read-only, so Atlas keeps ownership of its own file."""
+    """The catalog, read-only, so Atlas keeps ownership of its own file.
+
+    A context manager: use it with `with`, which closes the handle. Holding
+    one open would keep Atlas's own file undeletable on Windows.
+    """
     return atlas_mcp.open_catalog()
 
 

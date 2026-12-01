@@ -527,3 +527,347 @@ Record significant **approved** decisions; do not confuse proposals with impleme
   `test/select_and_switch_cost_test.dart` (benchmark, needs `ATLAS_BENCH=1`
   and a catalog copy) measures each stage; after this, 728 / 1,562 / 1,734 /
   423 ms. Revisit when any single stage there passes a second again.
+
+## PERF-002 — The UI isolate never waits on a subprocess pipe (Accepted, 2026-11-25)
+
+- **Context:** selecting a model left the window pegged on one core and the
+  model never appeared. Measured on the running app (1.10.51, pid 118440):
+  the importer child was alive for 12 minutes having used 0.25 s of CPU --
+  blocked, not working -- while the window's own thread took 557 CPU-seconds.
+  The same file, same binary, with its stdout drained, imports in **0.31 s**
+  and prints **5,306,239 bytes** of JSON. Five `/health` calls on the bridge
+  took 6,637 / 3,967 / 3,297 / 3,705 / 7,480 ms, which is the gap between
+  turns of the event loop.
+- **Decision and rationale:** the drain for a full import runs on a worker
+  isolate (`runMeshImporterOffThread`, `Isolate.run`). A Windows pipe holds
+  about 64 KB, so an asynchronous drain on the UI isolate needs one turn of
+  the event loop per buffer: measured at **more than 60 turns** for this one
+  model. Multiply by a turn that takes seconds and a 0.31 s import becomes
+  minutes. Nothing about how busy the window is can stall a worker's pipe.
+  The bytes are also collected as whole reads (`BytesBuilder`) rather than
+  through `expand`, which turned each 64 KB read into 64 thousand stream
+  events.
+- **Tradeoffs / risks:**
+  - One isolate per import. It is tens of milliseconds against a subprocess
+    and a parse, and the classification queue has done this since it existed.
+  - Probes stay on the caller's isolate: they print tens of bytes, one buffer
+    holds that, and they already run inside a classify isolate.
+  - `jsonDecode` of the result is still synchronous on the UI isolate -- one
+    block of a few hundred milliseconds for a large model, counted as
+    `importer json` by the watchdog (OBS-001). Moving it would mean sending a
+    decoded map between isolates, which is its own copy.
+- **Affected components and source references:** `lib/main.dart` --
+  `runMeshImporter`, `runMeshImporterOffThread`, `importFbxWithUfbx`.
+- **Validation and revisit trigger:**
+  `test/importer_off_thread_test.dart` blocks the calling isolate in 200 ms
+  slices and counts the turns the import needs: 60+ before (the test's cap),
+  under 10 after. Corpus-gated. Revisit if a model load is ever reported slow
+  again while the window is responsive -- that would be a different cause.
+
+## PERF-003 — One pose per clip frame, not one per display frame (Accepted, 2026-11-25)
+
+- **Context:** the animation player's ticker called `setState` on every vsync.
+  Each rebuild skins every vertex of the character (`poseSkinnedPositions`)
+  and rasterises the whole pane, both on the UI isolate -- animated frames
+  deliberately bypass the render worker, because the geometry changes every
+  frame and there is no stable scene for the worker to hold.
+- **Decision and rationale:** the ticker advances its clock always and
+  rebuilds only when the clip's frame index changes. A 30 fps clip on a 60 Hz
+  display was paying for every frame twice; on a 144 Hz display, nearly five
+  times. Redrawing the same frame cannot change a pixel, so nothing is lost.
+- **Tradeoffs / risks:** `_elapsed` is now assigned outside `setState` on the
+  ticks that change nothing. That is only correct while the frame index is the
+  only thing on screen derived from it -- a readout of elapsed seconds would
+  have to move inside the guard.
+- **Affected components and source references:** `lib/main.dart` --
+  `animationFrameAt`, `_SkeletonPlayerState._frameAt`, its ticker.
+- **Validation and revisit trigger:**
+  `test/animation_frame_rate_test.dart`, including the count of ticks in one
+  second of 144 Hz that change the frame (30 of 144). Revisit by moving
+  animated rasterising to the render worker -- send the posed positions, not
+  the geometry -- which is the real fix for playback cost and is not done.
+
+## OBS-001 — The app names the stage that froze it (Accepted, 2026-11-25)
+
+- **Context:** a 30-60 s stall was diagnosed by measuring stages against a
+  copy of the catalog, and a 12-minute one could only be narrowed by
+  elimination from outside the process -- thread CPU, child processes, bridge
+  latency. Nothing in the app could say what was running.
+- **Decision and rationale:** a 250 ms periodic timer on the UI isolate whose
+  own lateness is the measurement: a blocked isolate cannot run the reporter
+  either, so the lateness of a tick is the block. When a gap passes 750 ms it
+  logs the gap and a tally of the stages that ran -- `sort`, `filter`,
+  `collapse`, the three index builds, `raster`, `scene flatten`, `skinning`,
+  `thumbnail`, `importer json` -- busiest first. One count per call, not per
+  asset.
+- **Tradeoffs / risks:**
+  - It names stages, it does not time them. The line says what ran during a
+    block, not which part of it was slow; the benchmark test is still what
+    measures a stage.
+  - A block in code with no counter in it reports "nothing instrumented ran",
+    which is itself the answer: instrument that next.
+  - The counters are plain globals, so a worker isolate's own rasterising
+    lands in that worker's copy and never in the window's tally.
+- **Affected components and source references:** `lib/main.dart` --
+  `UiStallWatchdog`, `uiStallReport`, `describeUiStages`, `countUiStage`,
+  `uiStageCounts`; started beside the bridge, stopped in `dispose`.
+- **Validation and revisit trigger:** `test/ui_stall_watchdog_test.dart` (the
+  decision is a pure function; the timer measures real lateness and cannot be
+  faked). Revisit if a stall is reported and the log names nothing.
+
+## TAG-002 — The strip reports the store, not this process (Accepted, 2026-11-25)
+
+- **Context:** Mike read "Visual tagging has not been started" in the window
+  and concluded the library had never been tagged. It had: 48,137 distinct
+  models selected, 48,131 embedded, 0 to do (`tag_assets.py --dry-run`), over
+  a store of 138,747 vectors. The strip's idle text meant "no run has
+  happened in this process", which is true of every ordinary launch.
+- **Decision and rationale:** the idle strip reads one table beside the
+  catalog -- `select source, count(*) from embedding_index group by source` --
+  and says how many models and textures have vectors. Reading is enough:
+  starting the embedder to answer it would load 325 MB of model to print a
+  number, and recomputing what is *outstanding* would restate in Dart the
+  selection logic that `tagging.py` owns (EMB-001).
+- **Tradeoffs / risks:**
+  - It reports what is there, not completeness. "48,148 models and 90,599
+    textures are tagged" does not claim the library is finished, because
+    Atlas cannot know that without Python's selection rules.
+  - A store it cannot read falls back to the old sentence. Nothing read and
+    nothing tagged are different claims, but the strip has nothing better to
+    say and must not invent a number.
+- **Affected components and source references:** `lib/main.dart` --
+  `TaggedCounts`, `readTaggedCounts`, `VisualTaggingStrip.idleMessage`,
+  `_loadTaggedCounts`.
+- **Validation and revisit trigger:** `test/tagged_counts_test.dart` (the
+  read, including the empty, absent and unreadable cases) and the new group in
+  `test/visual_tagging_strip_test.dart`. Revisit if the store grows a third
+  `source` that is not a model render.
+
+## PERF-004 — One list refresh per sweep of verdicts, not one per file (Accepted, 2026-11-25)
+
+- **Context:** with the texture filter on anything but `all`, the window
+  burned one core continuously -- 557 CPU-seconds when first sampled, 2,754
+  fifty minutes later, with no model import in flight for most of it -- and
+  turns of its event loop were 3,297-7,480 ms apart. The mechanism is in
+  source: the filter pass itself queues every model it has no texture verdict
+  for (`_assetsMatching`, the `hasValid == null` branch), and
+  `_validateModelTexture` then called `setState` with `_invalidateAssetViews()`
+  **per file**. Each of those re-runs both filter passes and both collapses
+  over 480,826 assets, about 1.3 s, and in `type` sort mode a 1,734 ms
+  re-sort as well. There are about 48,000 models to get verdicts for, and a
+  verdict for a non-FBX model is instant -- no subprocess, which is why the
+  thread stayed busy with no importer process to show for it. The classify
+  queue had already learned this lesson: `_applyModelKinds` folds a chunk of
+  400 in at a time, and its comment says why.
+- **Decision and rationale:** the verdict lands in `modelHasValidTextures`
+  immediately; the redraw it implies goes through `ListRefreshCoalescer`,
+  which refreshes once per 1,500 ms burst. The window is deliberately longer
+  than a refresh costs, so a sweep cannot spend more of the thread redrawing
+  the list than validating files. Nothing about the verdicts changes.
+- **Tradeoffs / risks:**
+  - A row can take up to 1.5 s to appear or disappear while a sweep runs.
+    That is a background sweep over tens of thousands of files; the
+    alternative was a window that could not draw at all.
+  - The verdict map is now written outside `setState`. Correct because the
+    pending refresh is what rebuilds, but a future reader of that map must
+    not assume a rebuild has already happened.
+  - It caps the refresh rate, not the cost of one refresh. A refresh is still
+    1.3 s of UI thread; incremental filtering is the real answer and is not
+    done. See the Problems list.
+  - Validating a filter over the whole library still means importing every
+    FBX model in it, three at a time. That is inherent to the filter, and
+    since PERF-002 it is off the UI isolate.
+- **Affected components and source references:** `lib/main.dart` --
+  `ListRefreshCoalescer`, `listRefreshWindowMs`, `_listRefresh`,
+  `_validateModelTexture`, `_processModelValidationQueue`.
+- **Validation and revisit trigger:**
+  `test/list_refresh_coalescer_test.dart` (5 tests, on the fake clock):
+  50 verdicts in a burst cost one refresh, 50 over five seconds cost at most
+  ten, a verdict after a quiet spell still redraws, and cancelling drops the
+  pending one. Revisit when `UiStallWatchdog` reports a block whose tally is
+  dominated by `filter` and `collapse` again.
+
+## PERF-005 — The filter waits for the typist (Accepted, 2026-11-29)
+
+- **Context:** Mike reported the filter lagging while typing. The search box
+  was already debounced, at 120 ms (`_onSearchChanged`), and that is shorter
+  than an ordinary gap inside typing -- 150 ms a key is brisk but
+  unremarkable -- so nearly every letter started a filter pass. Measured on
+  the real 480,826-asset catalog by
+  `test/select_and_switch_cost_test.dart` (ATLAS_BENCH=1, 2026-11-29): a
+  pass carrying a query costs **485 ms**, the collapse after it **198 ms**
+  with its keys warm and **681 ms** cold. Both run on the UI thread, so a
+  pass started mid-word blocks the keystrokes behind it, which is what the
+  box felt like. The sort is not re-run (its key carries the catalog
+  revision and sort mode, not the query) and the unqueried pass behind the
+  `12 / 300` denominator stays cached, so one keystroke costs one pass plus
+  one collapse, about 0.7 s.
+- **Decision and rationale:** `TypingDebouncer` restarts its timer on every
+  keystroke and runs the filter `typingPauseMs` = **400 ms** after the last
+  one. 400 ms clears the gaps inside typing and is still shorter than the
+  0.7 s pass it holds back, so the worst case is about 1.1 s from the last
+  keystroke to a filtered list, against a window that previously could not
+  echo the letters being typed. Emptying the box filters immediately
+  (`runNow`): the unfiltered list is already cached, and a cleared box still
+  showing matches reads as broken. The folder box gets the same treatment
+  and its own timer -- it walks and rebuilds a tree of 20,655 folders per
+  keystroke, and a keystroke in one box must not cancel the pass the other
+  is waiting on.
+- **Tradeoffs / risks:**
+  - 400 ms of deliberate delay after typing stops. It buys back the
+    keystrokes the old window was dropping on the floor.
+  - Distinct from `ListRefreshCoalescer` (PERF-004) and easy to confuse:
+    that one fires a fixed window after the **first** request in a burst,
+    this one restarts on each. Both exist because the questions differ --
+    "has the user stopped?" against "how often may the list redraw?"
+  - It does not make a pass cheaper. 485 ms over the catalog is still the
+    cost of the one pass that does run; incremental filtering remains the
+    real answer and is unstarted.
+- **Affected components and source references:** `lib/main.dart` --
+  `typingPauseMs`, `TypingDebouncer`, `_searchDebounce`,
+  `_folderFilterDebounce`, `_onSearchChanged`, `_onFolderFilterChanged`.
+- **Validation and revisit trigger:**
+  `test/typing_debouncer_test.dart` (7 tests, on the fake clock) and a
+  widget-level regression test in `test/browse_ui_test.dart` that types
+  `d/do/doo/door` at 150 ms a letter and asserts `uiStageCounts['filter']`
+  stays at 0 until typing stops -- verified failing with the window set back
+  to 120 ms, passing at 400 ms. Revisit if a pass gets cheap enough to run
+  per keystroke, which is what incremental filtering would mean.
+
+## HYG-001 — A handle closed is a file that can be deleted (Accepted, 2026-11-29)
+
+- **Context:** `%TEMP%` held **5,889 `atlas-*` directories**, 4,092 files
+  and 50.5 MB, the oldest from 2026-11-13. Two causes, both measured on
+  2026-11-29:
+  1. Of 24 `tempfile.mkdtemp` sites in the Python suites, 20 registered no
+     cleanup at all.
+  2. The four that did ask were **refused**, and asked with
+     `ignore_errors=True`, so nothing said so. `with sqlite3.connect(...)`
+     commits or rolls back; it does not close. Every one of the 15
+     `with open_catalog() as connection:` blocks left a handle open, and on
+     Windows an open handle makes a file undeletable. A probe showed it
+     exactly: after one `handle_tools_call` the catalog's directory could
+     not be removed, after an explicit `close()` it could.
+  The same held for the embedder: `_embed_worker` is a child process bound
+  to one store, kept until the process exits, so each `SimilarTest` left a
+  child holding `embeddings_index.sqlite` open in a directory already being
+  removed — eight per run.
+- **Decision and rationale:** `open_catalog` is now a
+  `@contextlib.contextmanager` that closes in a `finally`. Every call site
+  already used `with`, so none changed. `close_embed_worker()` stops the
+  child and drops the global, and the suite calls it before its store goes.
+  The suites' temp directories are created through a local `temp_dir`
+  helper that registers `shutil.rmtree` with `addCleanup` or
+  `addClassCleanup`, which run after the matching teardown, so a store
+  closed there is closed before its files go.
+- **Tradeoffs / risks:**
+  - `open_catalog()` no longer returns a connection, so a future caller
+    that forgets `with` gets a context manager rather than something it can
+    `.execute()` on. Every existing caller, `tagging.open_catalog_readonly`
+    included, already used `with`.
+  - Rows survive their connection (they are read into memory), but a
+    *cursor* used after the block would now fail. There is no `yield`
+    anywhere in `atlas_mcp.py`, so nothing can consume one lazily.
+  - The fix does not touch the 5,889 directories already on disk; that is
+    Mike's to remove.
+- **Affected components and source references:**
+  `work/atlas_mcp/atlas_mcp.py` — `open_catalog`,
+  `close_embed_worker`; `work/atlas_mcp/tagging.py` —
+  `open_catalog_readonly` docstring; `work/atlas_mcp/test_atlas_mcp.py` and
+  `test_tagging.py` — `temp_dir`, 20 converted sites,
+  `SimilarTest.tearDown`.
+- **Validation and revisit trigger:** `CatalogHandleTest` (3 tests) asserts
+  the directory can be **removed** with `ignore_errors` off — the
+  symptom, not the mechanism — after a tool call and after a read,
+  and that the handle is closed when the block ends. Measured at the suite
+  level, which is the fail-before/pass-after: the three suites grew
+  `%TEMP%` by 21 directories per run before (13 + 8) and by **0** after,
+  with 451 tests passing. Revisit if a new long-lived reader of the store
+  appears; it needs the same closing treatment.
+
+## PERF-006 — Patch the list the change touches, not the whole list (Accepted, 2026-11-30)
+
+- **Context:** four things change an asset without changing the catalog —
+  an FBX classification, a texture verdict, an ignore toggle, a model
+  import — and each one threw both derived lists away. Rebuilding them
+  is a filter pass and a collapse over every asset, twice: measured on the
+  480,826-asset catalog on 2026-11-30, 899 ms for the unqueried list
+  (360,814 rows) and 515 ms for a queried one, so **1,415 ms of UI thread
+  per change**. PERF-004 caps how often that happens; it does not make it
+  cheap. All four callers already knew exactly which assets had changed and
+  discarded that.
+- **Decision and rationale:** `AssetListView` holds the state a patch needs
+  — a byte per asset saying whether it passed (480 KB, against the tens
+  of megabytes a set of ids costs) and the display position of each row,
+  ascending and so searchable. A change re-asks the predicate of the changed
+  asset only, works out its group's row from `TwinIndex`, and edits that one
+  row. **4.0 ms** per changed asset, 378x cheaper than a refresh.
+  - The predicate was lifted out of its closure first, into
+    `AssetFilterPass`, so the whole-catalog pass and the patch ask the same
+    question of an asset by running the same function. Two copies of a
+    predicate that long would drift.
+  - The derivation itself is unchanged: `collapseAssetVersions` still does
+    the collapse, so grouping has one implementation. What the view adds is
+    the state needed to undo and redo one row of it.
+  - A burst is staged whole and then applied, because the cost of changing a
+    row is not finding it but moving the tail of the list. Two ways to apply
+    it, chosen by size, both measured on 360,814 rows:
+
+        assets changed   splicing   one pass
+                     1     6.1 ms    24.8 ms
+                     2    10.3 ms    24.0 ms
+                     4    19.3 ms    22.6 ms
+                     6    28.5 ms    23.6 ms
+                   100   449.8 ms    23.9 ms
+
+    They meet at about five changed assets, which is `defaultRowSpliceLimit`
+    = 6 staged edits. An ignore toggle splices; a coalesced sweep of
+    verdicts takes the single pass.
+- **Tradeoffs / risks:**
+  - Two code paths through a patch, and a patched list that could drift from
+    what the filters say. Both are answered the same way: every property is
+    asserted of both paths, against a full re-derivation, after every
+    change.
+  - `AssetItem.sortSlot` is a cached position, true only for the list the
+    view was derived from. Trusted only after an identity check
+    (`identical(_ordered[slot], asset)`), which costs nothing and catches a
+    re-sort; a view that fails it refuses the patch and the caller
+    re-derives.
+  - In `type` sort mode the order itself comes from `effectiveType`, which a
+    classification changes, so `_applyAssetChanges` refuses there and the
+    sorted list is rebuilt. Missing that would have mis-ordered the list in
+    one mode only.
+  - The pass is rebuilt per patch rather than kept, because
+    `_applyModelKinds` calls `resetRigIndex()` and a pass holding the old
+    index would answer with it.
+  - A patch that cannot finish marks the view and returns false, and the
+    caller falls back to `_invalidateAssetViews()` — which is what used
+    to happen every time. Nothing crashes, and nothing shows a wrong list.
+  - About 7 MB per view of row positions and membership, two views, on a
+    process already holding 480,826 assets.
+  - Not addressed: the single pass is 23.9 ms whatever it carries, because
+    it rebuilds two 360,814-entry lists. A structure with cheap insertion
+    would remove that floor, and is a much larger change.
+- **Affected components and source references:**
+  `work/asset_atlas_native/lib/main.dart` — `AssetFilterPass`,
+  `AssetListView`, `defaultRowSpliceLimit`, `_CatalogScreenState._cacheKeyFor`,
+  `_filterPassFor`, `_assetsMatching`, `_applyAssetChanges`,
+  `_applyOrInvalidate`, `_pendingListChanges`, `TwinIndex.groupFor`,
+  `AssetItem.sortSlot`; the four callers `_applyModelKinds`,
+  `_validateModelTexture`, the `referencedByModel` sweep, and the ignore
+  toggle.
+- **Validation and revisit trigger:**
+  `test/incremental_filter_test.dart` — 18 tests, every one of them run
+  through both paths: 200 single ignore toggles, 150 random bursts of one to
+  six assets, a sweep of texture verdicts arriving one at a time, a group
+  emptied and brought back, the shown file of a group hidden, and the two
+  refusals. The property asserted after every change is that the patched
+  list equals a full derivation, row for row and member for member. Checked
+  by mutation: making a group sit at its last member fails 5 of them, and
+  making an equal-rank tie pick the last file fails 4.
+  `test/incremental_filter_cost_test.dart` (`@Tags(['benchmark'])`, reads the
+  real catalog read-only) is where every number above comes from. Exact
+  commands and counts: `flutter analyze` — No issues found;
+  `flutter test` — 922 passed, 40 skipped, 0 failed. Revisit if the 23.9 ms
+  floor on a large burst starts showing, or if a fifth thing starts
+  mutating an asset in place without reporting which.
